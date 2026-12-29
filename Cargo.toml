@@ -1,6 +1,6 @@
 [package]
 name = "floral-native"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 description = "花笺 Native · Windows 原生 Markdown 笔记应用"
 repository = "https://github.com/Narcissu-s1/floral-native"

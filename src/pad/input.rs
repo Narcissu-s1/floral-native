@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_S, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, DragFinish, SetWindowSubclass};
@@ -14,9 +14,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetDlgItem,
     GetWindowRect, SendMessageW, SetTimer, SetWindowPos, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DROPFILES,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, HTCAPTION, HTCLIENT,
+    WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_NCMOUSELEAVE, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, HTCAPTION, HTCLIENT,
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE, HWND_TOPMOST, HWND_NOTOPMOST,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, LoadCursorW, SetCursor, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDC_SIZENESW, IDC_SIZENWSE,
@@ -485,7 +485,13 @@ enum Region {
 
 /// 根据鼠标客户区坐标计算命中的区域。
 fn hit_test(st: &PadState, x: i32, y: i32, w: i32, h: i32) -> Region {
+    if st.handle.is_some() {
+        return Region::None;
+    }
     let l = layout(st, w, h);
+    if rect_contains(&l.topmost, x, y) {
+        return Region::Hot(Hot::Topmost);
+    }
     if st.surface == Surface::Tile {
         if rect_contains(&l.tile_close, x, y) {
             return Region::Hot(Hot::TileClose);
@@ -614,16 +620,29 @@ pub fn on_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             0
         }
+        WM_NCMOUSEMOVE => {
+            if get_state(hwnd, |st| st.dock.is_some()) == Some(true) {
+                track_leave(hwnd, TME_LEAVE | TME_NONCLIENT);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEMOVE => {
+            if get_state(hwnd, |st| st.handle.is_some()) == Some(true) {
+                super::dock::reveal(hwnd);
+            }
             on_mousemove(hwnd, lparam);
             0
         }
         WM_LBUTTONDOWN => {
+            if super::dock::reveal(hwnd) {
+                track_leave(hwnd, TME_LEAVE);
+                return 0;
+            }
             on_lbutton_down(hwnd, lparam);
             0
         }
         WM_LBUTTONUP => {
-            if get_state(hwnd, |st| st.surface == Surface::Tile).unwrap_or(false) {
+            if get_state(hwnd, |st| st.surface == Surface::Tile || st.pressed == Hot::Topmost) == Some(true) {
                 finish_tile_press(hwnd, Some(client_xy(lparam)));
             } else {
                 on_lbutton_up(hwnd);
@@ -657,7 +676,8 @@ pub fn on_input_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             finish_tile_press(hwnd, None);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_MOUSELEAVE => {
+        WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+            super::dock::schedule(hwnd);
             on_mouse_leave(hwnd);
             0
         }
@@ -725,11 +745,14 @@ fn on_mousemove(hwnd: HWND, lparam: LPARAM) {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null_mut(), 0);
         }
     }
-    // 请求 WM_MOUSELEAVE
+    track_leave(hwnd, TME_LEAVE);
+}
+
+fn track_leave(hwnd: HWND, flags: u32) {
     unsafe {
         let mut tme = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
+            dwFlags: flags,
             hwndTrack: hwnd,
             dwHoverTime: 0,
         };
@@ -769,34 +792,44 @@ fn move_tile(hwnd: HWND, x: i32, y: i32) -> bool {
             windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null_mut(), 0);
         }
     }
-    unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetWindowRect(hwnd, &mut rc);
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            rc.left + dx,
-            rc.top + dy,
-            0,
-            0,
-            SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
+    let rc = super::window::window_rect(hwnd);
+    let pointer = POINT {
+        x: rc.left + x,
+        y: rc.top + y,
+    };
+    let bounds = RECT {
+        left: rc.left + dx,
+        top: rc.top + dy,
+        right: rc.right + dx,
+        bottom: rc.bottom + dy,
+    };
+    super::dock::place(hwnd, bounds, pointer);
     true
 }
 
-/// 按下后只有仍在关闭键内松手才关闭。失去捕获时直接取消，不执行任何按钮命令。
+fn toggle_topmost(hwnd: HWND) {
+    let Some(enabled) = get_state(hwnd, |st| !st.topmost) else { return };
+    let order = if enabled { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) } != 0 {
+        with_state(hwnd, |st| st.topmost = enabled);
+        unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null_mut(), 0) };
+    }
+}
+
 fn finish_tile_press(hwnd: HWND, release: Option<(i32, i32)>) {
     let rc = super::window::client_rect(hwnd);
-    let Some((pressed, close, dragging)) = with_state(hwnd, |st| {
-        let pressed = st.close_pressed || st.drag_intent.is_some();
-        let close = st.close_pressed
-            && release.is_some_and(|(x, y)| rect_contains(&layout(st, rc.right, rc.bottom).tile_close, x, y));
+    let Some((pressed, action, dragging)) = with_state(hwnd, |st| {
+        let pressed = st.pressed != Hot::None || st.drag_intent.is_some();
+        let action = match release {
+            Some((x, y)) if hit_test(st, x, y, rc.right, rc.bottom) == Region::Hot(st.pressed) => st.pressed,
+            _ => Hot::None,
+        };
         let dragging = st.dragging;
-        st.close_pressed = false;
+        st.pressed = Hot::None;
         st.drag_intent = None;
         st.dragging = false;
-        (pressed, close, dragging)
+        (pressed, action, dragging)
     }) else {
         return;
     };
@@ -812,19 +845,27 @@ fn finish_tile_press(hwnd: HWND, release: Option<(i32, i32)>) {
         }
         windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null_mut(), 0);
     }
-    if close {
-        close_window(hwnd);
+    if dragging {
+        super::dock::settle(hwnd);
+        track_leave(hwnd, TME_LEAVE);
+    } else {
+        super::dock::schedule(hwnd);
+    }
+    match action {
+        Hot::TileClose => close_window(hwnd),
+        Hot::Topmost => toggle_topmost(hwnd),
+        _ => {}
     }
 }
 
 /// Markdown 的可操作项优先，只有实际命中时才接管点击。外部调用不能持有状态借用。
 fn tile_down(hwnd: HWND, region: Region, x: i32, y: i32) {
     use crate::preview::tile::{self, Action};
-    unsafe {
-        SetFocus(hwnd);
+    if get_state(hwnd, |st| st.surface) == Some(Surface::Tile) {
+        unsafe { SetFocus(hwnd) };
     }
-    if region == Region::Hot(Hot::TileClose) {
-        with_state(hwnd, |st| st.close_pressed = true);
+    if let Region::Hot(button @ (Hot::TileClose | Hot::Topmost)) = region {
+        with_state(hwnd, |st| st.pressed = button);
     } else if region == Region::Drag {
         let action = get_state(hwnd, |st| st.tile_doc.as_ref()?.action(x, y)).flatten();
         match action {
@@ -868,7 +909,7 @@ fn on_lbutton_down(hwnd: HWND, lparam: LPARAM) {
     let h = rc.bottom - rc.top;
     let region = get_state(hwnd, |st| hit_test(st, x, y, w, h)).unwrap_or(Region::None);
 
-    if get_state(hwnd, |st| st.surface == Surface::Tile).unwrap_or(false) {
+    if region == Region::Hot(Hot::Topmost) || get_state(hwnd, |st| st.surface) == Some(Surface::Tile) {
         tile_down(hwnd, region, x, y);
         return;
     }

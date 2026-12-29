@@ -116,6 +116,8 @@ fn tr_hk(s: &str) -> &str {
         // ---- 宿主：对话框与命令行提示 ----
         "花笺" => "花箋",
         "花笺 Native" => "花箋 Native",
+        "置顶" => "置頂",
+        "取消置顶" => "取消置頂",
         "花笺 · 注册失败" => "花箋 · 註冊失敗",
         "花笺 · 撤销失败" => "花箋 · 撤銷失敗",
         "已有花笺实例正在运行，但尚未响应。请稍后重试。" => {
@@ -271,6 +273,8 @@ fn tr_en(s: &str) -> &str {
         // ---- 宿主：对话框与命令行提示 ----
         "花笺" => "Floral Note",
         "花笺 Native" => "Floral Native",
+        "置顶" => "Always on top",
+        "取消置顶" => "Disable always on top",
         "花笺 · 注册失败" => "Floral Note · Registration Failed",
         "花笺 · 撤销失败" => "Floral Note · Removal Failed",
         "已有花笺实例正在运行，但尚未响应。请稍后重试。" => {

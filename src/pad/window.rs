@@ -1,6 +1,6 @@
 //! 快记 / 钉屏窗口的创建、消息分派、子控件管理与窗口生命周期。
 //!
-//! 每张快记 / 磁贴都是一个独立的无边框置顶工具窗（不占任务栏）：
+//! 每张快记 / 磁贴都是一个独立的无边框工具窗（默认置顶，不占任务栏）：
 //! - 外观与交互全部自绘（见 `paint.rs`），正文使用系统多行 EDIT 控件保证中文输入、
 //!   选区、撤销、右键菜单与剪贴板行为；
 //! - 钉屏与快记在同一窗口内切换，草稿、光标与撤销历史不丢失；
@@ -24,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_SETFONT,
     GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SW_SHOW, SWP_NOZORDER, SWP_SHOWWINDOW, WNDCLASSEXW,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_MOUSEWHEEL, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, SPI_SETWORKAREA,
     WM_NCCALCSIZE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
@@ -604,6 +605,7 @@ pub fn switch_surface(hwnd: HWND, next: Surface) {
     if current == next {
         return;
     }
+    super::dock::reveal(hwnd);
     // 所有切换入口（含右键、双击、保存后返回）同步登记当前形态。
     tile_map().retain(|_, raw| *raw != hwnd as isize);
     pad_map().retain(|_, raw| *raw != hwnd as isize);
@@ -624,7 +626,8 @@ pub fn switch_surface(hwnd: HWND, next: Surface) {
         st.tile_follow_end = false;
         st.drag_intent = None;
         st.dragging = false;
-        st.close_pressed = false;
+        st.pressed = Hot::None;
+        st.dock = None;
         st.wheel_remainder = 0;
     });
     apply_surface_visibility(hwnd);
@@ -634,10 +637,11 @@ pub fn switch_surface(hwnd: HWND, next: Surface) {
     refresh_ui(hwnd);
     if next == Surface::Pad {
         unsafe { PostMessageW(hwnd, WM_PAD_FOCUS_BODY, 0, 0) };
-    } else if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd {
+    } else {
+        super::dock::settle(hwnd);
         // 键盘翻页由磁贴接管，避免焦点停留在已经隐藏的编辑框。
-        unsafe {
-            SetFocus(hwnd);
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd {
+            unsafe { SetFocus(hwnd) };
         }
     }
 }
@@ -1273,6 +1277,7 @@ pub unsafe extern "system" fn pad_wndproc(
         }
         WM_SIZE => {
             let area = client_rect(hwnd);
+            with_state(hwnd, |st| st.handle = None);
             let radius = get_state(hwnd, |st| (14 * st.dpi / 96) as i32).unwrap_or(14);
             crate::library::gfx::apply_round_region(hwnd,area.right,area.bottom,radius);
             layout_children(hwnd);
@@ -1284,7 +1289,9 @@ pub unsafe extern "system" fn pad_wndproc(
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_COPY_RESET {
+            if wparam == super::dock::TIMER_FOLD {
+                super::dock::fold(hwnd);
+            } else if wparam == TIMER_COPY_RESET {
                 KillTimer(hwnd,TIMER_COPY_RESET);
                 windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,null_mut(),0);
             } else if wparam == TIMER_AUTOSAVE {
@@ -1316,9 +1323,17 @@ pub unsafe extern "system" fn pad_wndproc(
         WM_DPICHANGED => {
             let new_dpi = (wparam & 0xffff) as u32;
             on_dpi_changed(hwnd, new_dpi, lparam as *const RECT);
+            super::dock::settle(hwnd);
             0
         }
+        WM_EXITSIZEMOVE | WM_DISPLAYCHANGE => {
+            super::dock::settle(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SETTINGCHANGE => {
+            if wparam == SPI_SETWORKAREA as usize {
+                super::dock::settle(hwnd);
+            }
             // 系统主题变化时若配置为跟随系统则刷新配色
             let theme = crate::shared::config().theme;
             if theme == "system" {

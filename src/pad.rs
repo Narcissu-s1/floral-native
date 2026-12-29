@@ -13,6 +13,7 @@
 //! - `window`：建窗、子控件、消息分派、形态切换、跨窗变更与关闭保护；
 //! - `input`：子控件子类化（键盘 / Tab 缩进 / 图片粘贴 / 拖放）、命中测试、悬停、右键菜单。
 
+mod dock;
 mod input;
 pub(crate) mod menu;
 mod model;

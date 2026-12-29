@@ -64,6 +64,7 @@ pub enum Hot {
     TabNew,
     TabOpen,
     Pin,
+    Topmost,
     Close,
     Clear,
     /// 钉屏右上角的取消钉屏按钮
@@ -294,7 +295,10 @@ pub struct PadState {
     /// 鼠标按下时的客户区坐标。移动达到阈值后才开始拖动。
     pub drag_intent: Option<(i32, i32)>,
     pub dragging: bool,
-    pub close_pressed: bool,
+    pub pressed: Hot,
+    pub topmost: bool,
+    pub dock: Option<super::dock::Edge>,
+    pub handle: Option<RECT>,
     /// 是否处于深色主题
     pub dark: bool,
     /// 当前主题配色
@@ -373,7 +377,10 @@ impl PadState {
             closing: false,
             drag_intent: None,
             dragging: false,
-            close_pressed: false,
+            pressed: Hot::None,
+            topmost: true,
+            dock: None,
+            handle: None,
             dark: false,
             theme: THEME_LIGHT,
             tile_bg: hex_to_color(SYSTEM_TILE_LIGHT),
@@ -527,6 +534,7 @@ pub struct Layout {
     pub tab_open: RECT,
     /// 图钉按钮
     pub pin: RECT,
+    pub topmost: RECT,
     /// 关闭按钮
     pub close: RECT,
     /// 顶部栏下方分隔线 y 坐标
@@ -575,7 +583,7 @@ pub fn layout(st: &PadState, w: i32, h: i32) -> Layout {
     let tab_top = p(14.0);
     let tab_h = p(31.0);
     // 在最小宽度下压缩标签与图标间距，保证操作区和字数互不重叠。
-    let compact = w < p(300.0);
+    let compact = w < p(330.0);
     let inset = if compact { p(8.0) } else { p(16.0) };
     let tab_w = if compact { p(36.0) } else { p(58.0) };
     let tab_new = rect(inset, tab_top, inset + tab_w, tab_top + tab_h);
@@ -586,7 +594,8 @@ pub fn layout(st: &PadState, w: i32, h: i32) -> Layout {
     let button = |right| rect(right - btn, p(15.0), right, p(43.0));
     let close = button(w - inset);
     let pin = button(close.left - gap);
-    let clear = button(pin.left - gap);
+    let mut topmost = button(pin.left - gap);
+    let clear = button(topmost.left - gap);
     let count = rect(tab_open.right, clear.top, clear.left - p(3.0), clear.bottom);
 
     let divider_y = p(49.0);
@@ -605,6 +614,9 @@ pub fn layout(st: &PadState, w: i32, h: i32) -> Layout {
 
     // 钉屏
     let tile_close = rect(w - p(8.0) - p(24.0), p(8.0), w - p(8.0), p(8.0) + p(24.0));
+    if st.surface == Surface::Tile {
+        topmost = rect(tile_close.left - p(29.0), p(8.0), tile_close.left - p(5.0), p(32.0));
+    }
     // 顶部单独留出拖动提示与关闭按钮的位置，标题和正文永远不会遮住它们。
     let text_top = if st.title_cache.trim().is_empty() {
         p(34.0)
@@ -620,6 +632,7 @@ pub fn layout(st: &PadState, w: i32, h: i32) -> Layout {
         tab_new,
         tab_open,
         pin,
+        topmost,
         close,
         divider_y,
         title,

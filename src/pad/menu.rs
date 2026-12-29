@@ -303,6 +303,10 @@ unsafe extern "system" fn menu_proc(
         WM_CLOSE => {
             DestroyWindow(hwnd);
         }
+        WM_DESTROY => {
+            super::dock::schedule(parent);
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
         _ => return DefSubclassProc(hwnd, msg, wp, lp),
     }
     0

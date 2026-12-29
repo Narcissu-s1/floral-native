@@ -172,14 +172,14 @@ def pad_layout(w: int, h: int, dpi: int, font_size: int = 14) -> dict:
     """按当前客户区尺寸与 DPI 计算自绘按钮中心坐标（物理像素）。"""
     s = dpi / 96.0
     p = lambda v: round_half_up(v * s)
-    compact = w < p(300.0)
+    compact = w < p(330.0)
     btn = p(24.0 if compact else 28.0)
     inset = p(8.0 if compact else 16.0)
     gap = p(2.0 if compact else 7.0)
     y = (p(15.0) + p(43.0)) // 2
     return {
         name: (w - inset - i * (btn + gap) - (btn + 1) // 2, y)
-        for i, name in enumerate(("close", "pin", "clear"))
+        for i, name in enumerate(("close", "pin", "topmost", "clear"))
     }
 
 
@@ -700,14 +700,16 @@ def selftest() -> int:
     # 1. 布局几何：96 DPI 260x260
     geo = pad_layout(260, 260, 96)
     check("layout_96_pin", geo["pin"] == (214, 29), f"pin={geo['pin']}")
-    check("layout_96_clear", geo["clear"] == (188, 29), f"clear={geo['clear']}")
+    check("layout_96_topmost", geo["topmost"] == (188, 29), f"topmost={geo['topmost']}")
+    check("layout_96_clear", geo["clear"] == (162, 29), f"clear={geo['clear']}")
     check("layout_96_close", geo["close"] == (240, 29), f"close={geo['close']}")
     # 144 DPI 下分别核对紧凑与常规顶栏。
     geo2 = pad_layout(390, 390, 144)
     check("layout_144_pin", geo2["pin"] == (321, 44), f"pin={geo2['pin']}")
-    check("layout_144_clear", geo2["clear"] == (282, 44), f"clear={geo2['clear']}")
+    check("layout_144_topmost", geo2["topmost"] == (282, 44), f"topmost={geo2['topmost']}")
+    check("layout_144_clear", geo2["clear"] == (243, 44), f"clear={geo2['clear']}")
     wide = pad_layout(540, 600, 144)
-    check("layout_144_wide", wide["clear"] == (389, 44), f"clear={wide['clear']}")
+    check("layout_144_wide", wide["clear"] == (336, 44), f"clear={wide['clear']}")
 
     # 3. 文本生成：正文长度 > 200 且含换行
     title, content = make_texts(1, "000000")

@@ -67,6 +67,7 @@ struct PaintInfo {
     mode: Mode,
     status: Status,
     hot: Hot,
+    topmost: bool,
     dark: bool,
     theme: Theme,
 
@@ -91,6 +92,7 @@ impl PaintInfo {
             mode: st.mode,
             status: st.status,
             hot: st.hot,
+            topmost: st.topmost,
             dark: st.dark,
             theme: st.theme,
 
@@ -291,6 +293,7 @@ fn paint_toolbar_buttons(hdc: HDC, info: &PaintInfo) {
     }
     let pin_color = if pin_hot { t.ink_faint } else { t.ink_ghost };
     draw_icon(hdc, &l.pin, s, pin_color, crate::icons::IconKind::Pin);
+    draw_topmost(hdc, l, info.topmost, info.hot, t.paper, t.bamboo, t.ink_faint);
 
     // 关闭按钮：hover 时浅红底 + 红色叉
     let color = if info.hot == Hot::Close { t.danger } else { t.ink_faint };
@@ -311,6 +314,10 @@ fn paint_edit_actions(hdc: HDC, info: &PaintInfo) {
     let count = format!("{} {}", info.count, crate::locale::tr("字"));
     let (text, color) = match info.status {
         Status::SaveFailed => (crate::locale::tr(info.status.label()).to_owned(), t.danger),
+        _ if info.hot == Hot::Topmost && l.count.right - l.count.left >= (50.0 * l.s) as i32 => {
+            let label = if info.topmost { "取消置顶" } else { "置顶" };
+            (crate::locale::tr(label).to_owned(), t.bamboo)
+        }
         Status::Copied => (crate::locale::tr(info.status.label()).to_owned(), t.bamboo),
         Status::Dirty => (format!("· {count}"), t.ink_faint),
         _ => (count, t.ink_faint),
@@ -533,6 +540,16 @@ fn paint_tile_paper(dc: HDC, area: RECT, paper: Color, dark: bool) {
     }
 }
 
+fn draw_topmost(dc: HDC, l: &Layout, enabled: bool, hot: Hot, paper: Color, accent: Color, muted: Color) {
+    let hovered = hot == Hot::Topmost;
+    let ink = if enabled || hovered { accent } else { muted };
+    if enabled || hovered {
+        let tint = if hovered { 0.23 } else { 0.12 };
+        fill_round(dc, &l.topmost, (12.0 * l.s) as i32, mix_color(paper, accent, tint));
+    }
+    draw_icon(dc, &l.topmost, l.s, ink, crate::icons::IconKind::Topmost);
+}
+
 /// 独立的磁贴画面。标题、正文和拖动条共用一张纸，Markdown 不填充额外底色。
 fn paint_tile(dc: HDC, st: &mut PadState, area: RECT) {
     use crate::icons::IconKind;
@@ -540,18 +557,32 @@ fn paint_tile(dc: HDC, st: &mut PadState, area: RECT) {
     let px = |v: f32| (l.s * v).round() as i32;
     let colors = tile_palette(st.tile_bg);
     let dark = super::state::luminance(st.tile_bg) <= 0.18;
-    paint_tile_paper(dc, area, st.tile_bg, dark);
-    unsafe {
-        SetBkMode(dc, TRANSPARENT as i32);
-    }
-    draw_round_outline(dc, &area, px(14.), colors.border);
     let accent = if dark {
         rgb(143, 192, 165)
     } else {
         rgb(55, 104, 77)
     };
+    if let Some(handle) = st.handle {
+        let cx = (handle.left + handle.right) / 2;
+        let cy = (handle.top + handle.bottom) / 2;
+        let (dx, dy) = if handle.right - handle.left < handle.bottom - handle.top {
+            (px(1.5), px(16.))
+        } else {
+            (px(16.), px(1.5))
+        };
+        let brush = unsafe { CreateSolidBrush(mix_color(st.tile_bg, accent, 0.25)) };
+        unsafe {
+            FillRect(dc, &handle, brush);
+            DeleteObject(brush);
+        }
+        fill_round(dc, &rect(cx - dx, cy - dy, cx + dx, cy + dy), px(2.), accent);
+        return;
+    }
+    paint_tile_paper(dc, area, st.tile_bg, dark);
+    unsafe { SetBkMode(dc, TRANSPARENT as i32) };
+    draw_round_outline(dc, &area, px(14.), colors.border);
     let grip = mix_color(st.tile_bg, accent, if st.dragging { 0.96 } else { 0.52 });
-    let close = if st.hot == Hot::TileClose || st.close_pressed {
+    let close = if st.hot == Hot::TileClose || st.pressed == Hot::TileClose {
         if dark {
             rgb(255, 152, 140)
         } else {
@@ -560,15 +591,25 @@ fn paint_tile(dc: HDC, st: &mut PadState, area: RECT) {
     } else {
         mix_color(st.tile_bg, colors.title, 0.68)
     };
-    let (r, g, b) = super::state::split_color(grip);
-    crate::icons::icon(
-        dc,
-        IconKind::Grip,
-        area.right / 2,
-        px(16.),
-        px(32.),
-        ((r << 16) | (g << 8) | b) as u32,
-    );
+    if st.hot == Hot::Topmost {
+        let label = if st.topmost { "取消置顶" } else { "置顶" };
+        let mut hint = rect(px(12.), px(8.), l.topmost.left - px(6.), px(32.));
+        let old = unsafe { SelectObject(dc, st.font_small) };
+        unsafe { SetTextColor(dc, accent) };
+        draw_text(dc, crate::locale::tr(label), &mut hint, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        unsafe { SelectObject(dc, old) };
+    } else {
+        let (r, g, b) = super::state::split_color(grip);
+        crate::icons::icon(
+            dc,
+            IconKind::Grip,
+            area.right / 2,
+            px(16.),
+            px(32.),
+            ((r << 16) | (g << 8) | b) as u32,
+        );
+    }
+    draw_topmost(dc, &l, st.topmost, st.hot, st.tile_bg, accent, colors.content);
     draw_close(dc, l.tile_close, l.s, close);
 
     let body = l.tile_content;
