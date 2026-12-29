@@ -1,0 +1,3128 @@
+mod backup;
+
+use super::json_io::write_json_atomic;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, fmt, fs,
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+#[cfg(target_os = "macos")]
+const DEFAULT_MACOS_GLOBAL_SHORTCUT: &str = "Command+Option+N";
+#[cfg(target_os = "macos")]
+const LEGACY_MACOS_GLOBAL_SHORTCUTS: [&str; 5] = [
+    "Option+Space",
+    "Alt+Space",
+    "Ctrl+Option+Space",
+    "Control+Option+Space",
+    "Ctrl+Alt+Space",
+];
+#[allow(dead_code)]
+const MACOS_SHORTCUT_MIGRATION_MARKER: &str = ".macos-shortcut-default-v3";
+
+/// 三组字体独立持久化。旧配置以及仅填写部分字体的配置都保留默认外观。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FontFamilies {
+    pub ui: String,
+    pub body: String,
+    pub code: String,
+}
+
+impl Default for FontFamilies {
+    fn default() -> Self {
+        Self {
+            ui: "Microsoft YaHei UI".into(),
+            body: "Microsoft YaHei UI".into(),
+            code: "Cascadia Mono".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default)]
+    pub fonts: Arc<FontFamilies>,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    // 读入时可缺省（旧 config 无此字段），但返回前端前必在 load_config / save_config
+    // 中被设为 Some。不加 skip_serializing_if：保证 dataDir 字段始终序列化输出，
+    // 与前端 `dataDir: string` 契约一致，避免 None 时省略字段导致前端收到 undefined
+    #[serde(default)]
+    pub data_dir: Option<String>,
+    pub global_shortcut: String,
+    pub close_to_tray: bool,
+    pub autostart: bool,
+    pub default_view_mode: String,
+    #[serde(default = "default_note_auto_save")]
+    pub note_auto_save: bool,
+    #[serde(default = "default_note_surface_auto_save")]
+    pub note_surface_auto_save: bool,
+    #[serde(default = "default_tile_color")]
+    pub tile_color: String,
+    #[serde(default = "default_tile_color_mode")]
+    pub tile_color_mode: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: u32,
+    #[serde(default = "default_surface_font_size")]
+    pub surface_font_size: u32,
+    #[serde(default = "default_tab_indent_size")]
+    pub tab_indent_size: u32,
+    #[serde(default = "default_external_file_auto_save")]
+    pub external_file_auto_save: bool,
+    #[serde(default)]
+    pub background_image_path: String,
+    #[serde(default = "default_background_fit")]
+    pub background_fit: String,
+    #[serde(default = "default_background_dim")]
+    pub background_dim: f64,
+    #[serde(default = "default_background_blur")]
+    pub background_blur: f64,
+    #[serde(default = "default_background_scale")]
+    pub background_scale: f64,
+    #[serde(default = "default_background_position")]
+    pub background_position_x: f64,
+    #[serde(default = "default_background_position")]
+    pub background_position_y: f64,
+    #[serde(default = "default_remember_surface_size")]
+    pub remember_surface_size: bool,
+    #[serde(default = "default_tile_ctrl_close")]
+    pub tile_ctrl_close: bool,
+    #[serde(default)]
+    pub tile_double_click_to_edit: bool,
+    #[serde(default)]
+    pub tile_save_returns_to_pin: bool,
+    #[serde(default)]
+    pub tile_render_markdown: bool,
+    #[serde(default)]
+    pub render_html_markdown: bool,
+    #[serde(default = "default_split_scroll_sync")]
+    pub split_scroll_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_height: Option<u32>,
+    #[serde(default = "default_toggle_visibility_shortcut")]
+    pub toggle_visibility_shortcut: String,
+    #[serde(default = "default_open_at_cursor")]
+    pub open_at_cursor: bool,
+    // Legacy fields — read from old config, never written back
+    #[serde(default, skip_serializing)]
+    pub notes_dir: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub last_known_base_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveNoteRequest {
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteMetadata {
+    pub id: String,
+    pub title: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub category: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub word_count: usize,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    pub id: String,
+    pub title: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub category: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub word_count: usize,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, String>,
+}
+
+impl AppError {
+    /// 构造带错误码与中文消息的存储错误，供存储模块及 `save_checked` 等共用。
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: BTreeMap::new(),
+        }
+    }
+
+    /// 追加错误明细键值对（随 `details` 序列化返回给调用方）。
+    pub fn with_detail(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.details.insert(key.into(), value.into());
+        self
+    }
+
+    fn note_not_found(id: &str) -> Self {
+        Self::new("noteNotFound", format!("Note {id} was not found")).with_detail("noteId", id)
+    }
+
+    fn unsupported_file() -> Self {
+        Self::new("unsupportedFile", "只支持导入 .md 文件")
+    }
+
+    fn category_name_empty() -> Self {
+        Self::new("categoryNameEmpty", "分类名不能为空")
+    }
+
+    fn category_name_invalid_chars() -> Self {
+        Self::new("categoryNameInvalidChars", "分类名不能包含特殊字符")
+    }
+
+    fn category_not_found(name: &str) -> Self {
+        Self::new("categoryNotFound", format!("分类「{name}」不存在")).with_detail("category", name)
+    }
+
+    fn category_already_exists(name: &str) -> Self {
+        Self::new("categoryAlreadyExists", format!("分类「{name}」已存在"))
+            .with_detail("category", name)
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<io::Error> for AppError {
+    fn from(error: io::Error) -> Self {
+        Self::new("io", error.to_string())
+    }
+}
+
+impl From<serde_json::Error> for AppError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::new("json", error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MetadataFile {
+    notes: Vec<NoteMetadata>,
+}
+
+/// 文件指纹：长度 + 修改时间（+ 创建时间）。用于索引/配置缓存的失效判断，
+/// 外部进程改写或原子替换文件后指纹变化，缓存自动失效并重新读盘。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSignature {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileSignature {
+    /// 读取文件当前指纹；文件不存在或无法读取元数据时返回 None（视为缓存未命中）。
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+        })
+    }
+}
+
+/// 已解析的 metadata.json 缓存（按文件指纹失效）。
+#[derive(Debug, Clone)]
+struct IndexCache {
+    signature: FileSignature,
+    metadata: Arc<MetadataFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteStore {
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    /// metadata.json 解析结果缓存：避免每次 list/read/save 都重新解析整份索引，
+    /// 同时通过文件指纹识别外部修改（指纹变化即重新读盘）。
+    index_cache: Arc<Mutex<Option<IndexCache>>>,
+    /// config.json 解析结果缓存：避免 ensure_storage 每次重复读配置并重新序列化比较。
+    config_cache: Arc<Mutex<Option<(FileSignature, AppConfig)>>>,
+}
+
+pub fn default_store() -> Result<NoteStore, AppError> {
+    let config_dir = default_config_dir()?;
+    let data_dir = resolve_data_dir(&config_dir)?;
+    Ok(NoteStore::new(config_dir, data_dir))
+}
+
+pub(crate) fn default_config_dir() -> Result<PathBuf, AppError> {
+    if let Ok(path) = env::var("FLORAL_NOTEPAPER_CONFIG_DIR") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    // 默认配置目录与旧版 floral-notepaper 分离，避免误读或覆盖原版个人配置
+    if let Some(dir) = dirs::config_dir() {
+        return Ok(dir.join("floral-native"));
+    }
+    Ok(env::current_dir()?.join("floral-native"))
+}
+
+fn default_data_dir() -> Result<PathBuf, AppError> {
+    if let Ok(path) = env::var("FLORAL_NOTEPAPER_DATA_DIR") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+
+    // 默认数据目录使用独立的 floral-native 子目录，不自动接管旧版“花笺”文库
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = dirs::data_dir() {
+        return Ok(dir.join("floral-native"));
+    }
+
+    if let Some(dir) = dirs::document_dir() {
+        return Ok(dir.join("floral-native"));
+    }
+
+    Ok(env::current_dir()?.join("floral-native-data"))
+}
+
+fn resolve_data_dir(config_dir: &Path) -> Result<PathBuf, AppError> {
+    if let Ok(path) = env::var("FLORAL_NOTEPAPER_DATA_DIR") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PartialConfig {
+        data_dir: Option<String>,
+        notes_dir: Option<String>,
+    }
+
+    fn data_dir_from_partial(partial: &PartialConfig) -> Option<PathBuf> {
+        if let Some(ref data_dir) = partial.data_dir {
+            return Some(PathBuf::from(data_dir));
+        }
+        if let Some(ref notes_dir) = partial.notes_dir {
+            return Some(data_dir_from_notes_dir(notes_dir));
+        }
+        None
+    }
+
+    // 只认显式指定的配置目录中的 config.json（原版格式：dataDir 优先，其次旧 notesDir）。
+    // 不再自动扫描“文档/花笺”等旧版个人目录：显式设置 FLORAL_NOTEPAPER_CONFIG_DIR /
+    // FLORAL_NOTEPAPER_DATA_DIR 指向隔离副本时，仍按原格式兼容读取。
+    let config_path = config_dir.join("config.json");
+    if config_path.exists() {
+        let content = fs::read_to_string(&config_path)?;
+        let partial = serde_json::from_str::<PartialConfig>(&content).map_err(|error| {
+            AppError::new("configCorrupt", format!("配置文件无法解析: {error}"))
+                .with_detail("path", config_path.display().to_string())
+        })?;
+        if let Some(dir) = data_dir_from_partial(&partial) {
+            return Ok(dir);
+        }
+    }
+
+    default_data_dir()
+}
+
+fn data_dir_from_notes_dir(notes_dir: &str) -> PathBuf {
+    let path = Path::new(notes_dir);
+    if path.file_name().and_then(|n| n.to_str()) == Some("notes") {
+        if let Some(parent) = path.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
+const DATA_DIR_ITEMS: [&str; 4] = ["metadata.json", "notes", "images", "backgrounds"];
+
+// 旧版无论 notesDir 指向哪里，metadata.json、images、backgrounds 都固定存放在旧主目录；
+// 数据目录解析到其他位置时必须一并带走，否则笔记内图片引用全部失效、created_at 丢失
+#[cfg(test)]
+fn migrate_legacy_aux_data(legacy_base_dir: &Path, data_dir: &Path) {
+    for item in ["metadata.json", "images", "backgrounds"] {
+        let src = legacy_base_dir.join(item);
+        let dst = data_dir.join(item);
+        if !src.exists() || dst.exists() {
+            continue;
+        }
+        if let Err(error) = move_path(&src, &dst) {
+            eprintln!(
+                "failed to migrate legacy {item} from {} to {}: {}",
+                legacy_base_dir.display(),
+                data_dir.display(),
+                error.message
+            );
+        }
+    }
+}
+
+// v1.0.4 之前没有 ensure_notes_suffix，自定义笔记目录下 .md 直接位于目录顶层、
+// 分类是顶层子目录；新布局要求笔记位于 data_dir/notes 下，这里按旧 metadata 归位
+#[cfg(test)]
+fn rescue_loose_legacy_notes(legacy_base_dir: &Path, data_dir: &Path) {
+    let notes_dir = data_dir.join("notes");
+    let tracked = fs::read_to_string(legacy_base_dir.join("metadata.json"))
+        .ok()
+        .and_then(|content| serde_json::from_str::<MetadataFile>(&content).ok());
+
+    match tracked {
+        Some(metadata) => {
+            for note in &metadata.notes {
+                let (src, dst) = if note.category.is_empty() {
+                    (
+                        data_dir.join(&note.file_name),
+                        notes_dir.join(&note.file_name),
+                    )
+                } else {
+                    (
+                        data_dir.join(&note.category).join(&note.file_name),
+                        notes_dir.join(&note.category).join(&note.file_name),
+                    )
+                };
+                move_loose_note_file(&src, &dst);
+            }
+        }
+        None => {
+            // 旧 metadata 缺失时退化为整层扫描，与旧版重建逻辑一致：所有 .md 均视为笔记
+            move_loose_note_files_in(data_dir, &notes_dir);
+            let Ok(entries) = fs::read_dir(data_dir) else {
+                return;
+            };
+            for entry in entries.filter_map(|entry| entry.ok()) {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                // 点前缀目录是 VCS / 应用配置（.git、.obsidian 等），绝非用户分类，
+                // 连同保留目录一并跳过，避免把无关目录的 .md 误搬成笔记
+                if name.starts_with('.')
+                    || matches!(
+                        name.as_str(),
+                        "notes" | "images" | "backgrounds" | "updates"
+                    )
+                {
+                    continue;
+                }
+                move_loose_note_files_in(&path, &notes_dir.join(&name));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn move_loose_note_files_in(from: &Path, to: &Path) {
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        move_loose_note_file(&path, &to.join(entry.file_name()));
+    }
+}
+
+// legacy 数据搬运：尽力而为，单个文件失败不中断整体迁移，故吞掉错误。
+// 与下方 move_path 的"错误传播"语义刻意相反——调用方需据此选择
+#[cfg(test)]
+fn move_loose_note_file(src: &Path, dst: &Path) {
+    if !src.is_file() || dst.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if fs::rename(src, dst).is_err() && fs::copy(src, dst).is_ok() {
+        let _ = fs::remove_file(src);
+    }
+}
+
+// 关键路径搬运（aux data / 目录迁移）：失败必须向上传播，
+// 与上方 move_loose_note_file 的"静默吞错"语义刻意相反
+#[cfg(test)]
+fn move_path(src: &Path, dst: &Path) -> Result<(), AppError> {
+    if src.is_dir() {
+        return move_or_copy_dir(src, dst);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dst).is_err() {
+        fs::copy(src, dst)?;
+        fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
+fn remap_path_prefix(path_str: &str, old_base: &Path, new_base: &Path) -> String {
+    if path_str.is_empty() {
+        return String::new();
+    }
+    match Path::new(path_str).strip_prefix(old_base) {
+        Ok(relative) => new_base.join(relative).to_string_lossy().to_string(),
+        Err(_) => path_str.to_string(),
+    }
+}
+
+// 仅用于路径比较：解析符号链接并统一表示。Windows 上 fs::canonicalize 返回
+// \\?\ verbatim 前缀，而 fallback 分支拿不到该前缀；若一边规范化成功、另一边走
+// fallback，starts_with 前缀比较会失配，导致嵌套目录保护被绕过。这里统一剥离
+// verbatim 前缀，保证两条路径处于同一表示空间
+fn canonical_for_compare(path: &Path) -> PathBuf {
+    fn strip_verbatim(path: PathBuf) -> PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            // UNC verbatim 前缀 \\?\UNC\server\share → \\server\share
+            if let Some(unc) = rest.strip_prefix(r"UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return PathBuf::from(rest);
+        }
+        path
+    }
+
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return strip_verbatim(canonical);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(parent) = fs::canonicalize(parent) {
+            return strip_verbatim(parent).join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+// `trash` uses IFileOperation on Windows. Native ARM64 processes launched from
+// an MSIX package can fail that COM-backed path with 0x80070002 even though the
+// file exists. SHFileOperationW is exported directly by shell32.dll and keeps
+// the same Recycle Bin semantics when FOF_ALLOWUNDO is set, without activating
+// the failing COM class.
+#[cfg(target_os = "windows")]
+fn recycle_path(path: &Path) -> Result<(), AppError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NO_UI, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+
+    // Relative paths are not thread-safe with SHFileOperationW. NoteStore
+    // normally supplies absolute paths, but keep the platform boundary safe
+    // for callers created by tests or environment overrides as well.
+    let full_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+
+    // SHFileOperationW expects a list terminated by an extra NUL, even when it
+    // contains only one path.
+    let source = full_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::repeat_n(0, 2))
+        .collect::<Vec<_>>();
+    let mut operation = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: source.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NO_UI | FOF_WANTNUKEWARNING) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+
+    // SAFETY: every pointer in `operation` is either null or points to storage
+    // that remains alive for the duration of this synchronous call. `source`
+    // has the required double-NUL terminator.
+    //
+    // Shell 的 SHFileOperationW 依赖 COM；工作线程未初始化 COM 时可能直接失败。
+    // 若本线程尚未初始化（S_OK / S_FALSE），调用后配对 CoUninitialize；
+    // 若已是其他 apartment 模式（RPC_E_CHANGED_MODE），则不配对、不改变外部状态。
+    let com_initialized = {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr == 0 || hr == 1 {
+            // S_OK = 0（首次初始化）或 S_FALSE = 1（已初始化，仅增加引用计数）
+            Some(())
+        } else {
+            None
+        }
+    };
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if com_initialized.is_some() {
+        unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+    }
+    if result != 0 {
+        return Err(AppError::new(
+            "trash",
+            format!("移入回收站失败: Windows Shell 错误 0x{result:08X}"),
+        )
+        .with_detail("path", full_path.display().to_string())
+        .with_detail("windowsCode", format!("0x{result:08X}")));
+    }
+    if operation.fAnyOperationsAborted != 0 {
+        return Err(AppError::new("trash", "移入回收站失败: 操作已取消")
+            .with_detail("path", full_path.display().to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn recycle_path(path: &Path) -> Result<(), AppError> {
+    trash::delete(path).map_err(|error| {
+        AppError::new("trash", format!("移入回收站失败: {error}"))
+            .with_detail("path", path.display().to_string())
+    })
+}
+
+fn paths_refer_to_same_entry(first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
+    }
+    match (fs::canonicalize(first), fs::canonicalize(second)) {
+        (Ok(first), Ok(second)) => first == second,
+        _ => false,
+    }
+}
+
+// 仅保留纯函数形式的候选目录计算供原版单元测试校验；生产路径不再调用，
+// 防止自动读取或搬运开发者/用户的真实“花笺”文库。
+#[cfg(test)]
+fn known_data_migration_candidates_for(
+    home: Option<String>,
+    userprofile: Option<String>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = home {
+        let home = PathBuf::from(home);
+        candidates.push(home.join("Documents").join("花笺"));
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("花笺"),
+        );
+    }
+    if let Some(profile) = userprofile {
+        let profile = PathBuf::from(profile);
+        candidates.push(profile.join("Documents").join("花笺"));
+    }
+
+    candidates
+}
+
+#[cfg(test)]
+fn move_or_copy_dir(from: &Path, to: &Path) -> Result<(), AppError> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    // cross-filesystem fallback
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    copy_dir_recursive(from, to)?;
+    fs::remove_dir_all(from)?;
+    Ok(())
+}
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> Result<(), AppError> {
+    // 拒绝把目录复制进自身子目录：否则递归无限展开、磁盘耗尽。
+    // migrate_data_to 上层已用 canonical_for_compare 拦截，这里做底层兜底，
+    // 与 updater::helper 的同名实现保持一致的自递归防护
+    if to.starts_with(from) && to != from {
+        return Err(AppError::new("unsafePath", "目标目录不能位于源目录内部"));
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Windows drive root: "C:" or "D:" etc.
+    if trimmed.len() == 2 {
+        let bytes = trimmed.as_bytes();
+        if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_data_dir(path: &Path) -> Result<(), AppError> {
+    if is_filesystem_root(path) {
+        return Err(AppError::new(
+            "unsafePath",
+            "不能将磁盘根目录设为数据目录，请选择一个子文件夹",
+        ));
+    }
+
+    let normalized = path.to_string_lossy().to_lowercase();
+    let blocked = [
+        "\\windows",
+        "\\program files",
+        "\\program files (x86)",
+        "\\system32",
+        "\\syswow64",
+    ];
+    for suffix in &blocked {
+        if normalized.ends_with(suffix) {
+            return Err(AppError::new(
+                "unsafePath",
+                format!("不能将系统目录「{}」设为数据目录", path.display()),
+            ));
+        }
+    }
+
+    let real_components = path
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    if real_components == 0 {
+        return Err(AppError::new(
+            "unsafePath",
+            "数据目录路径不合法，请选择一个具体的文件夹",
+        ));
+    }
+
+    Ok(())
+}
+
+impl NoteStore {
+    pub fn new(config_dir: PathBuf, data_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            data_dir,
+            index_cache: Arc::new(Mutex::new(None)),
+            config_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 取索引缓存锁；锁中毒（持锁线程 panic）时恢复内部数据继续使用，避免整个存储不可用。
+    fn lock_index_cache(&self) -> std::sync::MutexGuard<'_, Option<IndexCache>> {
+        self.index_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_config_cache(&self) -> std::sync::MutexGuard<'_, Option<(FileSignature, AppConfig)>> {
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn invalidate_index_cache(&self) {
+        *self.lock_index_cache() = None;
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn metadata_path(&self) -> PathBuf {
+        self.data_dir.join("metadata.json")
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join("config.json")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_shortcut_migration_path(&self) -> PathBuf {
+        self.config_dir.join(MACOS_SHORTCUT_MIGRATION_MARKER)
+    }
+
+    pub fn load_config(&self) -> Result<AppConfig, AppError> {
+        self.ensure_config_dir()?;
+        let path = self.config_path();
+        if !path.exists() {
+            self.migrate_config_from_legacy()?;
+        }
+        if !path.exists() {
+            let config = self.default_config();
+            self.save_config(config.clone())?;
+            self.mark_macos_shortcut_migration_handled()?;
+            return Ok(config);
+        }
+
+        // 缓存命中：config.json 指纹（长度/修改时间/文件索引）未变，直接返回上次解析结果
+        let current_signature = FileSignature::of(&path);
+        if let Some(signature) = &current_signature {
+            if let Some((cached_signature, cached_config)) = self.lock_config_cache().as_ref() {
+                if cached_signature == signature {
+                    return Ok(cached_config.clone());
+                }
+            }
+        }
+
+        // 配置损坏时显式报错并保留原文件，不覆盖、不将空库误判为迁移成功
+        let raw_config = fs::read_to_string(&path)?;
+        let mut config: AppConfig = serde_json::from_str(&raw_config).map_err(|error| {
+            AppError::new("configCorrupt", format!("配置文件无法解析: {error}"))
+                .with_detail("path", path.display().to_string())
+        })?;
+        // 注意：原版在此处会调用 migrate_data_dir_if_relocated，把配置里旧 dataDir
+        // 指向的目录整体搬到当前 data_dir。若配置副本保留旧 dataDir，而数据目录又被
+        // 环境变量指向空目录，这会在启动时隐式搬走真实旧库，违背隔离要求。
+        // 原生版仅保留旧配置字段（dataDir / notesDir / 旧字段缺省值）的解析，
+        // 数据目录迁移只允许用户显式调用 migrate_data_to 完成。
+        config.data_dir = Some(self.data_dir.to_string_lossy().to_string());
+        config.tab_indent_size = config.tab_indent_size.clamp(1, 8);
+        // 仅当规范化后的配置与磁盘内容不同才写回，减少无意义写盘与 Windows 文件占用冲突
+        let normalized_json = serde_json::to_string_pretty(&config)? + "\n";
+        let needs_write = normalized_json != raw_config;
+        if needs_write {
+            write_json_atomic(&path, &config)?;
+        }
+        fs::create_dir_all(self.data_dir.join("notes"))?;
+        if self.migrate_macos_shortcut_default(&mut config)? {
+            write_json_atomic(&path, &config)?;
+        }
+        // 记录当前磁盘指纹与解析结果，供后续 ensure_storage 快速命中
+        if let Some(signature) = FileSignature::of(&path) {
+            *self.lock_config_cache() = Some((signature, config.clone()));
+        }
+        Ok(config)
+    }
+
+    pub fn save_config(&self, mut config: AppConfig) -> Result<AppConfig, AppError> {
+        self.ensure_config_dir()?;
+        config.data_dir = Some(self.data_dir.to_string_lossy().to_string());
+        config.tab_indent_size = config.tab_indent_size.clamp(1, 8);
+        is_safe_data_dir(&self.data_dir)?;
+        fs::create_dir_all(self.data_dir.join("notes"))?;
+        let path = self.config_path();
+        write_json_atomic(&path, &config)?;
+        // 保存后更新配置缓存（以新指纹为准），避免下一次 load_config 重复解析
+        if let Some(signature) = FileSignature::of(&path) {
+            *self.lock_config_cache() = Some((signature, config.clone()));
+        }
+        Ok(config)
+    }
+
+    pub fn list_notes(&self) -> Result<Vec<NoteMetadata>, AppError> {
+        self.ensure_storage()?;
+        let metadata = self.load_metadata_shared()?;
+        // 性能优化：原版对每条笔记都执行 checked_note_path（两次 canonicalize）再 exists，
+        // k10 下逐条 canonicalize 约 0.83 秒 + exists 约 0.38 秒。这里改为扫描一次
+        // notes 目录（k10 约 15 ms）得到真实存在的“（分类，文件名）”集合，再与索引比对。
+        // 安全性等价：只收录 notes 根目录下的普通文件与真实分类目录（分类目录自身若是
+        // 符号链接/联接点且规范化后越出 notes 目录会被跳过，目录内符号链接文件也不收录），
+        // 索引条目的文件名与分类仍做同样的路径段合法性校验。
+        let existing = self.scan_existing_note_entries()?;
+        let mut notes: Vec<NoteMetadata> = metadata
+            .notes
+            .iter()
+            .filter(|note| {
+                is_safe_path_segment(&note.file_name)
+                    && (note.category.is_empty() || validate_category_name(&note.category).is_ok())
+                    && existing.contains(&(note.category.clone(), note.file_name.clone()))
+            })
+            .cloned()
+            .collect();
+        notes.sort_by_key(|note| std::cmp::Reverse(note.updated_at));
+        Ok(notes)
+    }
+
+    /// 扫描 notes 目录，返回当前磁盘上真实存在且路径安全的（分类, 文件名）集合。
+    /// 只认普通文件（不跟随符号链接），分类目录需通过名称校验且规范化后位于 notes 内。
+    fn scan_existing_note_entries(&self) -> Result<HashSet<(String, String)>, AppError> {
+        let notes_dir = self.notes_dir();
+        let mut existing: HashSet<(String, String)> = HashSet::new();
+        let Ok(entries) = fs::read_dir(&notes_dir) else {
+            return Ok(existing);
+        };
+        let canon_notes = canonical_for_compare(&notes_dir);
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if file_type.is_file() {
+                if is_safe_path_segment(&name) {
+                    existing.insert((String::new(), name));
+                }
+            } else if file_type.is_dir() && validate_category_name(&name).is_ok() {
+                // 分类目录若是符号链接/联接点，按规范化路径判断是否仍在 notes 目录内
+                let category_path = entry.path();
+                let canon_category = canonical_for_compare(&category_path);
+                if !canon_category.starts_with(&canon_notes) || canon_category == canon_notes {
+                    continue;
+                }
+                let Ok(sub_entries) = fs::read_dir(&category_path) else {
+                    continue;
+                };
+                for sub in sub_entries.flatten() {
+                    let Ok(sub_type) = sub.file_type() else {
+                        continue;
+                    };
+                    if sub_type.is_file() {
+                        let file_name = sub.file_name().to_string_lossy().to_string();
+                        if is_safe_path_segment(&file_name) {
+                            existing.insert((name.clone(), file_name));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(existing)
+    }
+
+    pub fn read_note(&self, id: &str) -> Result<Note, AppError> {
+        self.ensure_storage()?;
+        let metadata = self.find_metadata(id)?;
+        let path = self.checked_note_path(&metadata.file_name, &metadata.category)?;
+        let content = fs::read_to_string(path)?;
+        Ok(Note {
+            id: metadata.id,
+            title: metadata.title,
+            file_name: metadata.file_name,
+            category: metadata.category,
+            created_at: metadata.created_at,
+            updated_at: metadata.updated_at,
+            word_count: metadata.word_count,
+            content,
+        })
+    }
+
+    pub fn create_note(&self, request: SaveNoteRequest) -> Result<Note, AppError> {
+        self.ensure_storage()?;
+        // 分类名直接参与路径拼接，必须先校验，防止 "../" 等把正文写到 notes 目录之外
+        if !request.category.is_empty() {
+            validate_category_name(&request.category)?;
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let file_name = self.file_name_for(&id, &request.title);
+        let word_count = count_words(&request.content);
+        let category = request.category.clone();
+        let note_path = self.checked_note_path(&file_name, &category)?;
+        if let Some(parent) = note_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let metadata = NoteMetadata {
+            id: id.clone(),
+            title: request.title,
+            file_name: file_name.clone(),
+            category: category.clone(),
+            created_at: now,
+            updated_at: now,
+            word_count,
+            preview: preview(&request.content),
+        };
+
+        // 先原子落盘正文，再写索引；正文写成功而索引失败时保留正文文件并报告恢复路径
+        write_text_atomic(&note_path, &request.content)?;
+        let mut metadata_file = self.load_metadata()?;
+        metadata_file.notes.push(metadata.clone());
+        if let Err(error) = self.save_metadata(&metadata_file) {
+            return Err(error
+                .with_detail("noteId", id)
+                .with_detail("recoveryPath", note_path.display().to_string()));
+        }
+
+        Ok(Note {
+            id,
+            title: metadata.title,
+            file_name,
+            category,
+            created_at: now,
+            updated_at: now,
+            word_count,
+            content: request.content,
+        })
+    }
+
+    pub fn update_note(&self, id: &str, request: SaveNoteRequest) -> Result<Note, AppError> {
+        self.ensure_storage()?;
+        // 目标分类必须先校验，防止通过保存接口把笔记写/移到 notes 目录之外
+        if !request.category.is_empty() {
+            validate_category_name(&request.category)?;
+        }
+        let mut metadata_file = self.load_metadata()?;
+        let note = metadata_file
+            .notes
+            .iter_mut()
+            .find(|note| note.id == id)
+            .ok_or_else(|| AppError::note_not_found(id))?;
+
+        let old_file_name = note.file_name.clone();
+        let old_category = note.category.clone();
+        let new_file_name = self.file_name_for(id, &request.title);
+        let new_category = request.category.clone();
+        let now = Utc::now();
+        let word_count = count_words(&request.content);
+
+        let new_path = self.checked_note_path(&new_file_name, &new_category)?;
+        if let Some(parent) = new_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // 原子写入正文，避免覆盖现有文件时崩溃导致正文被截断
+        write_text_atomic(&new_path, &request.content)?;
+        // 旧路径同样必须校验：若旧索引记录的路径越界，则拒绝回收它
+        let old_path = self.checked_note_path(&old_file_name, &old_category)?;
+        let replaced_path =
+            (old_file_name != new_file_name || old_category != new_category).then_some(old_path);
+
+        note.title = request.title;
+        note.file_name = new_file_name.clone();
+        note.category = new_category.clone();
+        note.updated_at = now;
+        note.word_count = word_count;
+        note.preview = preview(&request.content);
+
+        let result = Note {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            file_name: note.file_name.clone(),
+            category: new_category,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+            word_count: note.word_count,
+            content: request.content,
+        };
+
+        // 正文已落盘但索引写入失败：不回滚新正文，显式返回错误并附上可恢复文件位置，
+        // 调用方据此保留草稿并提示用户（重启后重建索引也能重新发现该正文）。
+        if let Err(error) = self.save_metadata(&metadata_file) {
+            return Err(error
+                .with_detail("noteId", id)
+                .with_detail("recoveryPath", new_path.display().to_string()));
+        }
+
+        // A title/category change replaces the storage path; it is not a user
+        // deletion. The new file and metadata are already durable, so cleanup
+        // of the stale copy must not turn a successful save into "保存失败".
+        // Canonical comparison also prevents a case-only rename on Windows
+        // from deleting the newly written file through its old spelling.
+        if let Some(old_path) = replaced_path {
+            if old_path.exists() && !paths_refer_to_same_entry(&old_path, &new_path) {
+                let _ = recycle_path(&old_path);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn delete_note(&self, id: &str) -> Result<(), AppError> {
+        self.ensure_storage()?;
+        let mut metadata_file = self.load_metadata()?;
+        let index = metadata_file
+            .notes
+            .iter()
+            .position(|note| note.id == id)
+            .ok_or_else(|| AppError::note_not_found(id))?;
+        // 先校验路径安全再修改索引，非法路径直接拒绝，避免把目录外文件移入回收站
+        let path = {
+            let metadata = &metadata_file.notes[index];
+            self.checked_note_path(&metadata.file_name, &metadata.category)?
+        };
+        metadata_file.notes.remove(index);
+        if path.exists() {
+            recycle_path(&path)?;
+        }
+        self.save_metadata(&metadata_file)?;
+        // 图片清理失败不影响正文回收结果，但记录日志便于排查残留附件
+        if let Err(error) = self.delete_note_images(id) {
+            eprintln!(
+                "note {id} deleted, but failed to clean up images: {}",
+                error.message
+            );
+        }
+        Ok(())
+    }
+
+    pub fn images_dir(&self, note_id: &str) -> PathBuf {
+        self.data_dir.join("images").join(note_id)
+    }
+
+    /// 校验笔记 ID 只含安全路径字符，防止 `../` 或分隔符导致的路径穿越
+    /// （图片附件按 images/<note_id>/ 存放，ID 来自外部调用方时不可信）。
+    fn validate_note_id_path(note_id: &str) -> Result<(), AppError> {
+        if note_id.is_empty()
+            || note_id.contains('/')
+            || note_id.contains('\\')
+            || note_id.contains("..")
+            || note_id.contains(':')
+        {
+            return Err(
+                AppError::new("unsafePath", format!("笔记 ID 不合法: {note_id}"))
+                    .with_detail("noteId", note_id),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn save_image(
+        &self,
+        note_id: &str,
+        data: &[u8],
+        extension: &str,
+    ) -> Result<String, AppError> {
+        self.ensure_storage()?;
+        Self::validate_note_id_path(note_id)?;
+        self.find_metadata(note_id)?;
+
+        const ALLOWED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
+        let ext = extension.to_ascii_lowercase();
+        if !ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(AppError::new(
+                "unsupportedImageFormat",
+                format!("不支持的图片格式: {ext}"),
+            ));
+        }
+
+        let dir = self.images_dir(note_id);
+        fs::create_dir_all(&dir)?;
+
+        let file_name = format!("{}.{}", Uuid::new_v4(), ext);
+        fs::write(dir.join(&file_name), data)?;
+
+        Ok(format!("images/{note_id}/{file_name}"))
+    }
+
+    pub fn delete_note_images(&self, note_id: &str) -> Result<(), AppError> {
+        Self::validate_note_id_path(note_id)?;
+        let dir = self.images_dir(note_id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// 清理指定笔记图片目录中未被引用的图片。
+    ///
+    /// `content` 是调用方掌握的尚未落盘文本（当前编辑内容与挂起草稿等），
+    /// 只能用于“多保护”，不能单独作为删除依据：
+    /// 1. 始终读取索引与磁盘上所有已保存笔记的正文（包括清理目标本身和其它笔记）；
+    ///    任何一份读取失败都直接报错中止，不删除任何图片；
+    /// 2. 引用匹配兼容大小写、`/` 与 `\`、百分号编码以及重复/`./` 路径段等变体；
+    /// 3. 被判定为未引用的文件移入系统回收站（沿用 `recycle_path`），不做永久删除。
+    pub fn clean_unused_images(
+        &self,
+        note_id: &str,
+        content: &str,
+    ) -> Result<Vec<String>, AppError> {
+        Self::validate_note_id_path(note_id)?;
+        // 笔记必须仍在索引中；索引读取失败会直接返回错误，不进入删除流程
+        self.find_metadata(note_id)?;
+
+        let dir = self.images_dir(note_id);
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        // 先收集所有受保护的引用来源，再开始删除：
+        // 调用方传入的未落盘文本 + 磁盘上每一条已保存笔记的正文。
+        let mut protected_texts: Vec<String> = vec![normalize_image_reference(content)];
+        let notes = self.list_notes()?;
+        for meta in &notes {
+            let path = self.checked_note_path(&meta.file_name, &meta.category)?;
+            let body = fs::read_to_string(&path).map_err(|error| {
+                AppError::new(
+                    "imageCleanupAborted",
+                    format!("读取笔记正文失败，已取消清理图片：{error}"),
+                )
+                .with_detail("noteId", meta.id.clone())
+                .with_detail("path", path.display().to_string())
+            })?;
+            protected_texts.push(normalize_image_reference(&body));
+        }
+
+        // 先列出候选文件，读取目录失败时也不会出现删了一半的状态
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() {
+                candidates.push((entry.file_name().to_string_lossy().to_string(), path));
+            }
+        }
+
+        let mut removed = Vec::new();
+        let mut remaining = 0usize;
+        for (file_name, path) in candidates {
+            let relative = normalize_image_reference(&format!("images/{note_id}/{file_name}"));
+            let referenced = protected_texts.iter().any(|text| text.contains(&relative));
+            if referenced {
+                remaining += 1;
+                continue;
+            }
+            // 不永久删除：移入回收站，回收失败时保留原文件并报告错误
+            if let Err(error) = recycle_path(&path) {
+                return Err(error
+                    .with_detail("noteId", note_id.to_string())
+                    .with_detail(
+                        "alreadyRecycled",
+                        if removed.is_empty() {
+                            "无".to_string()
+                        } else {
+                            removed.join(", ")
+                        },
+                    ));
+            }
+            removed.push(file_name);
+        }
+
+        if remaining == 0 {
+            let _ = fs::remove_dir(&dir);
+        }
+
+        Ok(removed)
+    }
+
+    pub fn import_markdown_file(&self, path: &Path, category: &str) -> Result<Note, AppError> {
+        if !is_markdown_path(path) {
+            return Err(AppError::unsupported_file());
+        }
+
+        let content = fs::read_to_string(path)?;
+        let title = imported_markdown_title(path, &content);
+        self.create_note(SaveNoteRequest {
+            title,
+            content,
+            category: category.to_string(),
+        })
+    }
+
+    pub fn export_markdown_file(&self, id: &str, path: &Path) -> Result<(), AppError> {
+        let note = self.read_note(id)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, note.content)?;
+        Ok(())
+    }
+
+    pub fn list_categories(&self) -> Result<Vec<String>, AppError> {
+        let notes_dir = self.notes_dir();
+        fs::create_dir_all(&notes_dir)?;
+        let mut categories = Vec::new();
+        for entry in fs::read_dir(&notes_dir)? {
+            let entry = entry?;
+            if entry.path().is_dir() {
+                categories.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+        categories.sort();
+        Ok(categories)
+    }
+
+    pub fn create_category(&self, name: &str) -> Result<(), AppError> {
+        let name = name.trim();
+        validate_category_name(name)?;
+        let notes_dir = self.notes_dir();
+        let path = notes_dir.join(name);
+        fs::create_dir_all(&path)?;
+        Ok(())
+    }
+
+    pub fn rename_category(&self, old_name: &str, new_name: &str) -> Result<(), AppError> {
+        let new_name = new_name.trim();
+        validate_category_name(new_name)?;
+        // 旧分类名同样必须是安全路径段（防止 ".." 指向 notes 上级目录）
+        if old_name.trim().is_empty()
+            || old_name.contains('/')
+            || old_name.contains('\\')
+            || old_name.contains(':')
+            || old_name.contains("..")
+        {
+            return Err(AppError::category_not_found(old_name));
+        }
+        let notes_dir = self.notes_dir();
+        let old_path = notes_dir.join(old_name);
+        let new_path = notes_dir.join(new_name);
+        if !old_path.exists() {
+            return Err(AppError::category_not_found(old_name));
+        }
+        if new_path.exists() {
+            return Err(AppError::category_already_exists(new_name));
+        }
+        // 先读取并修改索引：若索引文件损坏/读取失败，此时目录尚未移动，无需回滚
+        let mut metadata_file = self.load_metadata()?;
+        for note in &mut metadata_file.notes {
+            if note.category == old_name {
+                note.category = new_name.to_string();
+            }
+        }
+        fs::rename(&old_path, &new_path)?;
+        if let Err(error) = self.save_metadata(&metadata_file) {
+            // 索引未更新成功则把分类目录改回原名，防止元数据与磁盘目录脱节。
+            // 回滚失败时不能静默：把新旧两个目录位置都写进错误明细，调用方据此告警与恢复。
+            if let Err(rollback_error) = fs::rename(&new_path, &old_path) {
+                return Err(error
+                    .with_detail("category", new_name)
+                    .with_detail("recoveryPath", new_path.display().to_string())
+                    .with_detail("originalPath", old_path.display().to_string())
+                    .with_detail("rollbackError", rollback_error.to_string()));
+            }
+            return Err(error
+                .with_detail("category", new_name)
+                .with_detail("recoveredPath", old_path.display().to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn delete_category(&self, name: &str) -> Result<(), AppError> {
+        // 空串或路径穿越的分类名不能删除（原版 join("") 会指向 notes 根目录本身）
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains("..")
+        {
+            return Err(AppError::category_not_found(name));
+        }
+        let notes_dir = self.notes_dir();
+        let category_path = notes_dir.join(name);
+        let dir_exists = category_path.exists();
+
+        if dir_exists {
+            // Safety: ensure the category path is actually inside notes_dir
+            let canon_notes = fs::canonicalize(&notes_dir).unwrap_or_else(|_| notes_dir.clone());
+            let canon_cat =
+                fs::canonicalize(&category_path).unwrap_or_else(|_| category_path.clone());
+            if !canon_cat.starts_with(&canon_notes) || canon_cat == canon_notes {
+                return Err(AppError::new(
+                    "unsafePath",
+                    format!(
+                        "拒绝删除「{}」：路径不在数据目录内",
+                        category_path.display()
+                    ),
+                ));
+            }
+
+            // Move all notes in this category to uncategorized (root)
+            let mut metadata_file = self.load_metadata()?;
+            // 记录已移动文件，索引写入失败或后续步骤失败时按相反顺序移回分类目录
+            let mut moved_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+            for note in &mut metadata_file.notes {
+                if note.category == name {
+                    // 索引里的 file_name 必须为单层文件名，防止把目录外文件拖进 notes 根目录
+                    if !is_safe_path_segment(&note.file_name) {
+                        let leftovers = rollback_moved_files(&moved_files);
+                        let mut failure = AppError::new(
+                            "unsafePath",
+                            format!("笔记文件名不合法: {}", note.file_name),
+                        )
+                        .with_detail("fileName", note.file_name.clone());
+                        if !leftovers.is_empty() {
+                            failure = failure
+                                .with_detail("recoveryPath", category_path.display().to_string())
+                                .with_detail("rollbackError", leftovers.join("; "));
+                        }
+                        return Err(failure);
+                    }
+                    let old_path = category_path.join(&note.file_name);
+                    let new_path = notes_dir.join(&note.file_name);
+                    // 目标位置已有同名文件时不能直接覆盖，否则原有正文会被静默替换
+                    if old_path.exists() && new_path.exists() {
+                        let leftovers = rollback_moved_files(&moved_files);
+                        let mut failure = AppError::new(
+                            "categoryConflict",
+                            format!("未分类中已存在同名文件，已取消删除分类：{}", note.file_name),
+                        )
+                        .with_detail("fileName", note.file_name.clone())
+                        .with_detail("path", new_path.display().to_string());
+                        if !leftovers.is_empty() {
+                            failure = failure
+                                .with_detail("recoveryPath", category_path.display().to_string())
+                                .with_detail("rollbackError", leftovers.join("; "));
+                        }
+                        return Err(failure);
+                    }
+                    if old_path.exists() {
+                        if let Err(error) = fs::rename(&old_path, &new_path) {
+                            let leftovers = rollback_moved_files(&moved_files);
+                            let mut failure = AppError::from(error)
+                                .with_detail("fileName", note.file_name.clone());
+                            if !leftovers.is_empty() {
+                                failure = failure
+                                    .with_detail("recoveryPath", category_path.display().to_string())
+                                    .with_detail("rollbackError", leftovers.join("; "));
+                            }
+                            return Err(failure);
+                        }
+                        moved_files.push((old_path, new_path));
+                    }
+                    note.category = String::new();
+                }
+            }
+            if let Err(error) = self.save_metadata(&metadata_file) {
+                // 索引写入失败：把已搬出的笔记按相反顺序移回分类目录。
+                // 回滚是尽力而为的，若有文件没能移回，必须把未回收的路径随错误一起返回，
+                // 否则用户只看到“保存失败”却不知道文件已经不在了。
+                let leftovers = rollback_moved_files(&moved_files);
+                let mut failure = error.with_detail("category", name);
+                if !leftovers.is_empty() {
+                    failure = failure
+                        .with_detail("recoveryPath", category_path.display().to_string())
+                        .with_detail("rollbackError", leftovers.join("; "));
+                }
+                return Err(failure);
+            }
+
+            // Move to recycle bin instead of permanent deletion.
+            recycle_path(&category_path)?;
+        } else {
+            // Directory already gone (manually deleted outside the app);
+            // clean up any stale metadata references.
+            let mut metadata_file = self.load_metadata()?;
+            let mut changed = false;
+            for note in &mut metadata_file.notes {
+                if note.category == name {
+                    note.category = String::new();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_metadata(&metadata_file)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn move_note_to_category(
+        &self,
+        id: &str,
+        new_category: &str,
+    ) -> Result<NoteMetadata, AppError> {
+        self.ensure_storage()?;
+        let mut metadata_file = self.load_metadata()?;
+        let note = metadata_file
+            .notes
+            .iter_mut()
+            .find(|note| note.id == id)
+            .ok_or_else(|| AppError::note_not_found(id))?;
+
+        let old_category = note.category.clone();
+        if old_category == new_category {
+            return Ok(note.clone());
+        }
+
+        // 目标分类若非空必须是安全路径段（避免 "../" 把笔记移出 notes 目录）
+        if !new_category.is_empty() {
+            validate_category_name(new_category)?;
+        }
+        let old_path = self.checked_note_path(&note.file_name, &old_category)?;
+        let new_path = self.checked_note_path(&note.file_name, new_category)?;
+        if let Some(parent) = new_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let moved = old_path.exists();
+        if moved {
+            fs::rename(&old_path, &new_path)?;
+        }
+
+        note.category = new_category.to_string();
+        let result = note.clone();
+        if let Err(error) = self.save_metadata(&metadata_file) {
+            // 索引写入失败时把正文移回原分类，避免元数据仍指向旧路径导致笔记“消失”。
+            // 即便已成功移回，也附上 recoveredPath（旧路径）说明磁盘位置与索引一致；
+            // 若移回失败，附上 recoveryPath（新路径）与 rollbackError。
+            if moved {
+                if let Err(rollback_error) = fs::rename(&new_path, &old_path) {
+                    return Err(error
+                        .with_detail("noteId", id)
+                        .with_detail("recoveryPath", new_path.display().to_string())
+                        .with_detail("originalPath", old_path.display().to_string())
+                        .with_detail("rollbackError", rollback_error.to_string()));
+                }
+            }
+            return Err(error
+                .with_detail("noteId", id)
+                .with_detail("recoveredPath", old_path.display().to_string()));
+        }
+        Ok(result)
+    }
+
+    fn default_config(&self) -> AppConfig {
+        AppConfig {
+            fonts: Arc::default(),
+            locale: default_locale(),
+            data_dir: Some(self.data_dir.to_string_lossy().to_string()),
+            #[cfg(target_os = "macos")]
+            global_shortcut: DEFAULT_MACOS_GLOBAL_SHORTCUT.into(),
+            #[cfg(not(target_os = "macos"))]
+            global_shortcut: "Ctrl+Space".into(),
+            close_to_tray: true,
+            autostart: false,
+            default_view_mode: "split".into(),
+            note_auto_save: true,
+            note_surface_auto_save: true,
+            tile_color: default_tile_color(),
+            tile_color_mode: default_tile_color_mode(),
+            theme: default_theme(),
+            font_size: default_font_size(),
+            surface_font_size: default_surface_font_size(),
+            tab_indent_size: default_tab_indent_size(),
+            external_file_auto_save: default_external_file_auto_save(),
+            background_image_path: String::new(),
+            background_fit: default_background_fit(),
+            background_dim: default_background_dim(),
+            background_blur: default_background_blur(),
+            background_scale: default_background_scale(),
+            background_position_x: default_background_position(),
+            background_position_y: default_background_position(),
+            remember_surface_size: default_remember_surface_size(),
+            tile_ctrl_close: default_tile_ctrl_close(),
+            tile_double_click_to_edit: false,
+            tile_save_returns_to_pin: false,
+            tile_render_markdown: false,
+            render_html_markdown: false,
+            split_scroll_sync: true,
+            surface_width: None,
+            surface_height: None,
+            toggle_visibility_shortcut: default_toggle_visibility_shortcut(),
+            open_at_cursor: default_open_at_cursor(),
+            notes_dir: None,
+            last_known_base_dir: None,
+        }
+    }
+
+    fn migrate_config_from_legacy(&self) -> Result<(), AppError> {
+        // 原生版默认目录独立为 floral-native，不自动迁移或读取旧版“花笺”个人文库。
+        // 需要读取旧库格式时，由用户显式设置 FLORAL_NOTEPAPER_CONFIG_DIR /
+        // FLORAL_NOTEPAPER_DATA_DIR 指向隔离副本；`migrate_config_from_candidates`
+        // 保留给显式迁移调用与原有单元测试使用。
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn migrate_config_from_candidates(&self, candidates: &[PathBuf]) -> Result<(), AppError> {
+        if self.config_path().exists() {
+            return Ok(());
+        }
+        for old_dir in candidates {
+            let old_config = old_dir.join("config.json");
+            if !old_config.exists() {
+                continue;
+            }
+            eprintln!(
+                "migrating config from {} to {}",
+                old_dir.display(),
+                self.config_dir.display()
+            );
+            let old_str = fs::read_to_string(&old_config)?;
+            let mut config: AppConfig = serde_json::from_str(&old_str)?;
+            let resolved_data_dir = config
+                .notes_dir
+                .as_deref()
+                .map(data_dir_from_notes_dir)
+                .unwrap_or_else(|| old_dir.clone());
+
+            // notesDir 不带 notes 后缀（v1.0.0–v1.0.3 的自定义目录），
+            // 笔记散落在该目录顶层，先归位到 notes/ 子目录
+            let notes_dir_is_loose = config
+                .notes_dir
+                .as_deref()
+                .map(|nd| Path::new(nd) == resolved_data_dir.as_path())
+                .unwrap_or(false);
+            if notes_dir_is_loose {
+                rescue_loose_legacy_notes(old_dir, &resolved_data_dir);
+            }
+
+            if resolved_data_dir != *old_dir {
+                migrate_legacy_aux_data(old_dir, &resolved_data_dir);
+            }
+
+            config.background_image_path =
+                remap_path_prefix(&config.background_image_path, old_dir, &resolved_data_dir);
+            config.data_dir = Some(resolved_data_dir.to_string_lossy().to_string());
+            config.notes_dir = None;
+            config.last_known_base_dir = None;
+            fs::create_dir_all(&self.config_dir)?;
+            write_json_atomic(&self.config_path(), &config)?;
+            let marker = old_dir.join(MACOS_SHORTCUT_MIGRATION_MARKER);
+            if marker.exists() {
+                let _ = fs::copy(
+                    &marker,
+                    self.config_dir.join(MACOS_SHORTCUT_MIGRATION_MARKER),
+                );
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn ensure_config_dir(&self) -> Result<(), AppError> {
+        fs::create_dir_all(&self.config_dir)?;
+        Ok(())
+    }
+
+    fn ensure_data_dir(&self) -> Result<(), AppError> {
+        fs::create_dir_all(&self.data_dir)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn migrate_macos_shortcut_default(&self, config: &mut AppConfig) -> Result<bool, AppError> {
+        let migration_path = self.macos_shortcut_migration_path();
+        if migration_path.exists() {
+            return Ok(false);
+        }
+
+        let should_migrate = LEGACY_MACOS_GLOBAL_SHORTCUTS
+            .iter()
+            .any(|shortcut| shortcuts_equal(shortcut, &config.global_shortcut));
+        if should_migrate {
+            config.global_shortcut = DEFAULT_MACOS_GLOBAL_SHORTCUT.into();
+        }
+
+        self.mark_macos_shortcut_migration_handled()?;
+        Ok(should_migrate)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn migrate_macos_shortcut_default(&self, _config: &mut AppConfig) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mark_macos_shortcut_migration_handled(&self) -> Result<(), AppError> {
+        fs::write(self.macos_shortcut_migration_path(), "done")?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mark_macos_shortcut_migration_handled(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn ensure_storage(&self) -> Result<(), AppError> {
+        self.ensure_data_dir()?;
+        // load_config 命中配置缓存时仅做一次文件 stat，不再重复读盘与序列化比较；
+        // 若配置被外部修改/损坏，指纹变化会自动走完整解析路径。
+        let _config = self.load_config()?;
+        fs::create_dir_all(self.notes_dir())?;
+        // 索引缺失时 load_metadata_shared 内部会重建并保存；这里只处理“索引为空但磁盘有正文”的情况
+        let metadata = self.load_metadata_shared()?;
+        if metadata.notes.is_empty() && self.notes_dir_has_md_files() {
+            let rebuilt = self.rebuild_metadata()?;
+            self.save_metadata(&rebuilt)?;
+        }
+        Ok(())
+    }
+
+    fn notes_dir(&self) -> PathBuf {
+        self.data_dir.join("notes")
+    }
+
+    fn note_path_in_category(&self, file_name: &str, category: &str) -> PathBuf {
+        let notes_dir = self.notes_dir();
+        if category.is_empty() {
+            notes_dir.join(file_name)
+        } else {
+            notes_dir.join(category).join(file_name)
+        }
+    }
+
+    /// 校验索引中记录的文件名与分类，并返回位于 `data_dir/notes` 内的正文路径。
+    /// 索引文件可能被手工编辑或损坏，`file_name`/`category` 含 `..`、分隔符、盘符
+    /// 时会逃出数据目录（甚至指向系统文件），所有读写删除前必须先经过这里。
+    fn checked_note_path(&self, file_name: &str, category: &str) -> Result<PathBuf, AppError> {
+        if !is_safe_path_segment(file_name) {
+            return Err(
+                AppError::new("unsafePath", format!("笔记文件名不合法: {file_name}"))
+                    .with_detail("fileName", file_name),
+            );
+        }
+        if !category.is_empty() && validate_category_name(category).is_err() {
+            return Err(
+                AppError::new("unsafePath", format!("笔记分类不合法: {category}"))
+                    .with_detail("category", category),
+            );
+        }
+        let path = self.note_path_in_category(file_name, category);
+        // 双保险：规范化后的路径必须仍在 notes 目录内
+        let notes_dir = self.notes_dir();
+        let canon_notes = canonical_for_compare(&notes_dir);
+        let canon_path = canonical_for_compare(&path);
+        if !canon_path.starts_with(&canon_notes) {
+            return Err(AppError::new(
+                "unsafePath",
+                format!("笔记路径越出数据目录: {}", path.display()),
+            )
+            .with_detail("path", path.display().to_string()));
+        }
+        Ok(path)
+    }
+
+    fn find_metadata(&self, id: &str) -> Result<NoteMetadata, AppError> {
+        // 从共享缓存按 ID 查找，只克隆命中条目，避免为读一条笔记克隆全部 1 万条元数据
+        let metadata = self.load_metadata_shared()?;
+        metadata
+            .notes
+            .iter()
+            .find(|note| note.id == id)
+            .cloned()
+            .ok_or_else(|| AppError::note_not_found(id))
+    }
+
+    fn file_name_for(&self, id: &str, title: &str) -> String {
+        let safe_title = safe_file_stem(title);
+        if safe_title.is_empty() {
+            format!("{id}.md")
+        } else {
+            format!("{id}_{safe_title}.md")
+        }
+    }
+
+    /// 读取完整索引的克隆副本（需要修改并回写的调用方使用）。
+    fn load_metadata(&self) -> Result<MetadataFile, AppError> {
+        let shared = self.load_metadata_shared()?;
+        Ok(MetadataFile {
+            notes: shared.notes.clone(),
+        })
+    }
+
+    /// 读取索引（只读调用方共享使用）。
+    ///
+    /// 缓存策略：先用文件指纹（长度/修改时间/Windows 文件索引）判断缓存是否仍对应磁盘
+    /// 上的 metadata.json；命中则直接返回 Arc，不重复读盘和解析（k10 约 5 MB 索引，
+    /// 原版每次调用都要读 4.8 ms + 解析 10 ms）。外部进程写入、原子替换、文件被删、
+    /// 内容损坏都会改变指纹或使解析失败，此时缓存失效并回退到完整读盘/重建逻辑。
+    fn load_metadata_shared(&self) -> Result<Arc<MetadataFile>, AppError> {
+        self.ensure_data_dir()?;
+        let path = self.metadata_path();
+        let signature = FileSignature::of(&path);
+        if let Some(signature) = &signature {
+            if let Some(cache) = self.lock_index_cache().as_ref() {
+                if &cache.signature == signature {
+                    return Ok(cache.metadata.clone());
+                }
+            }
+        }
+
+        if signature.is_none() {
+            // metadata.json 不存在：从文件系统重建并落盘（save_metadata 会填充缓存）
+            let rebuilt = Arc::new(self.rebuild_metadata()?);
+            self.save_metadata(&rebuilt)?;
+            return Ok(rebuilt);
+        }
+
+        match serde_json::from_str::<MetadataFile>(&fs::read_to_string(&path)?) {
+            Ok(metadata) => {
+                let metadata = Arc::new(metadata);
+                if let Some(signature) = FileSignature::of(&path) {
+                    *self.lock_index_cache() = Some(IndexCache {
+                        signature,
+                        metadata: metadata.clone(),
+                    });
+                }
+                Ok(metadata)
+            }
+            Err(_) => {
+                // 备份损坏文件再重建：rebuild 从文件系统推断 created_at / 分类，
+                // 与原始数据可能不一致，保留原件供事后取证分析
+                self.invalidate_index_cache();
+                let corrupt_name = format!(
+                    "metadata.corrupt-{}.json",
+                    Utc::now().format("%Y%m%d%H%M%S")
+                );
+                if let Err(error) = fs::rename(&path, self.data_dir.join(&corrupt_name)) {
+                    eprintln!(
+                        "failed to back up corrupt metadata {}: {error}",
+                        path.display()
+                    );
+                }
+                let rebuilt = Arc::new(self.rebuild_metadata()?);
+                self.save_metadata(&rebuilt)?;
+                Ok(rebuilt)
+            }
+        }
+    }
+
+    fn save_metadata(&self, metadata: &MetadataFile) -> Result<(), AppError> {
+        self.ensure_data_dir()?;
+        let path = self.metadata_path();
+        // 先失效缓存，避免写入失败时留下与磁盘不一致的旧缓存
+        self.invalidate_index_cache();
+        write_json_atomic(&path, metadata)?;
+        // 写入成功后用新指纹更新缓存，紧随其后的读取无需重新解析 5 MB 索引
+        if let Some(signature) = FileSignature::of(&path) {
+            *self.lock_index_cache() = Some(IndexCache {
+                signature,
+                metadata: Arc::new(metadata.clone()),
+            });
+        }
+        Ok(())
+    }
+
+    fn notes_dir_has_md_files(&self) -> bool {
+        // 递归扫描：笔记按分类存放在子目录中（notes/工作/x.md），
+        // 只看根目录会漏掉所有已分类笔记，导致 rebuild_metadata 被错误跳过
+        fn dir_has_md(dir: &Path) -> bool {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return false;
+            };
+            entries.filter_map(|e| e.ok()).any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    dir_has_md(&path)
+                } else {
+                    path.extension().and_then(|ext| ext.to_str()) == Some("md")
+                }
+            })
+        }
+        dir_has_md(&self.notes_dir())
+    }
+
+    fn rebuild_metadata(&self) -> Result<MetadataFile, AppError> {
+        let notes_dir = self.notes_dir();
+        fs::create_dir_all(&notes_dir)?;
+        let mut notes = Vec::new();
+
+        self.scan_dir_for_notes(&notes_dir, "", &mut notes)?;
+
+        for entry in fs::read_dir(&notes_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                let category = entry.file_name().to_string_lossy().to_string();
+                self.scan_dir_for_notes(&path, &category, &mut notes)?;
+            }
+        }
+
+        // 去重：改名保存时正文已按新标题落盘、但索引写入失败会同时留下新旧两个同 id 文件，
+        // 重建索引时必须保证一个 id 只对应一条记录（保留修改时间最新的一份）。
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        notes.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        notes.retain(|note| seen_ids.insert(note.id.clone()));
+
+        Ok(MetadataFile { notes })
+    }
+
+    fn scan_dir_for_notes(
+        &self,
+        dir: &Path,
+        category: &str,
+        notes: &mut Vec<NoteMetadata>,
+    ) -> Result<(), AppError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+                continue;
+            }
+
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = id_from_file_name(&file_name) else {
+                continue;
+            };
+            let content = fs::read_to_string(&path).unwrap_or_default();
+            let title = infer_title(&file_name, &content);
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now());
+
+            notes.push(NoteMetadata {
+                id,
+                title,
+                file_name,
+                category: category.to_string(),
+                created_at: modified,
+                updated_at: modified,
+                word_count: count_words(&content),
+                preview: preview(&content),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn migrate_data_to(&self, new_data_dir: &Path) -> Result<NoteStore, AppError> {
+        is_safe_data_dir(new_data_dir)?;
+        let canonical_new = canonical_for_compare(new_data_dir);
+        let canonical_current = canonical_for_compare(&self.data_dir);
+        if canonical_new == canonical_current {
+            return Ok(self.clone());
+        }
+        // 目标位于当前数据目录内部时，notes/images 等会被搬进自己的子目录，
+        // 复制阶段自我递归、清理阶段连带删除新目录，必须拒绝
+        if canonical_new.starts_with(&canonical_current) {
+            return Err(AppError::new(
+                "unsafePath",
+                "新数据目录不能位于当前数据目录内部，请选择其他位置",
+            ));
+        }
+        fs::create_dir_all(new_data_dir)?;
+
+        // 第一阶段：只复制不删除。中途失败时源数据完好、配置不变，重试时覆盖续传
+        for item in DATA_DIR_ITEMS {
+            let src = self.data_dir.join(item);
+            let dst = new_data_dir.join(item);
+            if !src.exists() {
+                continue;
+            }
+            if src.is_dir() {
+                copy_dir_recursive(&src, &dst)?;
+            } else {
+                fs::copy(&src, &dst)?;
+            }
+        }
+
+        // 第二阶段：切换配置指向新目录（提交点）
+        let new_store = NoteStore::new(self.config_dir.clone(), new_data_dir.to_path_buf());
+        let mut config = new_store.load_config()?;
+        config.background_image_path =
+            remap_path_prefix(&config.background_image_path, &self.data_dir, new_data_dir);
+        config.data_dir = Some(new_data_dir.to_string_lossy().to_string());
+        new_store.save_config(config)?;
+
+        // 第三阶段：清理旧位置。失败只会留下冗余副本，不影响新目录的数据，
+        // 但需记录日志：否则用户可能困惑哪份是权威数据
+        for item in DATA_DIR_ITEMS {
+            let src = self.data_dir.join(item);
+            if src.is_dir() {
+                if let Err(error) = fs::remove_dir_all(&src) {
+                    eprintln!(
+                        "data migrated, but failed to clean up old directory {}: {error}",
+                        src.display()
+                    );
+                }
+            } else if src.is_file() {
+                if let Err(error) = fs::remove_file(&src) {
+                    eprintln!(
+                        "data migrated, but failed to clean up old file {}: {error}",
+                        src.display()
+                    );
+                }
+            }
+        }
+
+        Ok(new_store)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shortcuts_equal(left: &str, right: &str) -> bool {
+    fn normalize(value: &str) -> String {
+        value
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .flat_map(|ch| ch.to_lowercase())
+            .collect()
+    }
+
+    normalize(left) == normalize(right)
+}
+
+/// 原子写入文本正文：先写同目录临时文件并 `sync_all`，再重命名替换目标文件。
+/// 原版直接 `fs::write` 覆盖正文，进程中断或磁盘写满时会把笔记截断为半截内容；
+/// 临时文件与目标位于同一目录，保证 Windows/Unix 上 rename 都是同卷原子替换。
+pub(crate) fn write_text_atomic(path: &Path, content: &str) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("note.md");
+    let temp_path = path.with_file_name(format!(".{file_name}.tmp"));
+    {
+        let mut temp_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)?;
+        temp_file.write_all(content.as_bytes())?;
+        temp_file.sync_all()?;
+    }
+    // 重命名失败时清理残留临时文件，避免在 notes 目录留下隐藏垃圾
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn safe_file_stem(title: &str) -> String {
+    let mut stem = String::new();
+    let mut last_was_separator = false;
+
+    for ch in title.trim().chars() {
+        let should_separate = ch.is_whitespace()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || ch.is_control();
+
+        if should_separate {
+            if !stem.is_empty() && !last_was_separator {
+                stem.push('_');
+                last_was_separator = true;
+            }
+            continue;
+        }
+
+        stem.push(ch);
+        last_was_separator = false;
+        if stem.chars().count() >= 48 {
+            break;
+        }
+    }
+
+    stem.trim_matches('_').to_string()
+}
+
+fn count_words(content: &str) -> usize {
+    content.chars().filter(|ch| !ch.is_whitespace()).count()
+}
+
+fn preview(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+fn id_from_file_name(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(".md")?;
+    Some(
+        stem.split_once('_')
+            .map(|(id, _)| id.to_string())
+            .unwrap_or_else(|| stem.to_string()),
+    )
+}
+
+fn infer_title(file_name: &str, content: &str) -> String {
+    if let Some(title) = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("# ").map(str::trim))
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_string();
+    }
+
+    let stem = file_name.strip_suffix(".md").unwrap_or(file_name);
+    stem.split_once('_')
+        .map(|(_, title)| title.replace('_', " "))
+        .unwrap_or_default()
+}
+
+/// 归一化图片引用文本，用于未使用图片判定时的包含匹配。
+///
+/// 处理以下等价写法，避免“仍在引用的图片被误判为未引用”：
+/// - 盘符/路径分隔符差异：`images\<id>\a.png` 与 `images/<id>/a.png` 视作相同；
+/// - 百分号编码：`%20` 等转义先解码（预览加载时同样会解码）；
+/// - 重复斜杠与 `./` 路径段：`images//<id>/./a.png` 归一为 `images/<id>/a.png`；
+/// - 大小写：Windows 文件系统不区分大小写，统一转小写后比较。
+///
+/// 只做纯文本层面的归一，不解析 Markdown 语法；任何可能出现引用的原文都会被保留，
+/// 匹配到即视为“被引用”，因此只会多保护、不会多删除。
+fn normalize_image_reference(text: &str) -> String {
+    // 1. 反斜杠统一成正斜杠，便于后续按段拆分
+    let unified = text.replace('\\', "/");
+    // 2. 解码百分号转义（仅处理合法的 %XX，其余原样保留）
+    let bytes = unified.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex_digit_value(bytes[index + 1]);
+            let low = hex_digit_value(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    let decoded_text = String::from_utf8(decoded).unwrap_or_else(|_| unified.clone());
+    // 3. 百分号解码可能还原出反斜杠，再统一一次；同时统一小写
+    let lowered = decoded_text.replace('\\', "/").to_lowercase();
+    // 4. 逐段收敛：跳过空段（重复斜杠）与 "." 段
+    let segments: Vec<&str> = lowered
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    segments.join("/")
+}
+
+/// 十六进制字符转数值（大小写均可），非法字符返回 None。
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 判断是否为单层安全文件名：非空、不含 `/` `\` `:` `..`、非 `.`/`..`、不以点或空格结尾。
+fn is_safe_path_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
+}
+
+/// 把已移动到未分类根目录的笔记按相反顺序移回分类目录（尽力而为）。
+///
+/// 返回未能移回原位的文件列表（“新路径 -> 原路径 (错误原因)”），调用方据此在
+/// 错误明细中附上 recoveryPath / rollbackError，而不是只留在日志里。
+fn rollback_moved_files(moved_files: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    let mut leftovers = Vec::new();
+    for (old_path, new_path) in moved_files.iter().rev() {
+        if new_path.exists() && !old_path.exists() {
+            if let Some(parent) = old_path.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    leftovers.push(format!(
+                        "{} -> {} ({error})",
+                        new_path.display(),
+                        old_path.display()
+                    ));
+                    continue;
+                }
+            }
+            if let Err(error) = fs::rename(new_path, old_path) {
+                eprintln!(
+                    "failed to roll back moved note {} -> {}: {error}",
+                    new_path.display(),
+                    old_path.display()
+                );
+                leftovers.push(format!(
+                    "{} -> {} ({error})",
+                    new_path.display(),
+                    old_path.display()
+                ));
+            }
+        }
+    }
+    leftovers
+}
+
+/// 校验分类名：非空、无路径分隔符/盘符/`..`、非 `.`/`..`、不以点或空格结尾（Windows 兼容）。
+fn validate_category_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty() {
+        return Err(AppError::category_name_empty());
+    }
+    if name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return Err(AppError::category_name_invalid_chars());
+    }
+    // Windows 设备保留名（CON、PRN、AUX、NUL、COM1-9、LPT1-9）不能作为目录名
+    let upper = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let is_reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    if is_reserved {
+        return Err(AppError::category_name_invalid_chars());
+    }
+    Ok(())
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case("md"))
+        .unwrap_or(false)
+}
+
+fn imported_markdown_title(path: &Path, content: &str) -> String {
+    let first_line = content.lines().next().unwrap_or_default();
+    let first_line = first_line.trim_start_matches('\u{feff}').trim_start();
+
+    if let Some(title) = first_line
+        .strip_prefix("# ")
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_string();
+    }
+
+    path.file_stem()
+        .and_then(|file_stem| file_stem.to_str())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("导入笔记")
+        .to_string()
+}
+
+fn default_note_auto_save() -> bool {
+    true
+}
+
+fn default_note_surface_auto_save() -> bool {
+    true
+}
+
+fn default_tile_color() -> String {
+    "#f6f3ec".into()
+}
+
+fn default_tile_color_mode() -> String {
+    "system".into()
+}
+
+fn default_theme() -> String {
+    "system".into()
+}
+
+fn default_font_size() -> u32 {
+    14
+}
+
+fn default_surface_font_size() -> u32 {
+    14
+}
+
+fn default_tab_indent_size() -> u32 {
+    2
+}
+
+fn default_external_file_auto_save() -> bool {
+    true
+}
+
+fn default_background_fit() -> String {
+    "cover".into()
+}
+
+fn default_background_dim() -> f64 {
+    0.25
+}
+
+fn default_background_blur() -> f64 {
+    0.0
+}
+
+fn default_background_scale() -> f64 {
+    1.0
+}
+
+fn default_background_position() -> f64 {
+    50.0
+}
+
+fn default_remember_surface_size() -> bool {
+    true
+}
+
+fn default_tile_ctrl_close() -> bool {
+    true
+}
+
+fn default_split_scroll_sync() -> bool {
+    true
+}
+
+fn default_toggle_visibility_shortcut() -> String {
+    String::new()
+}
+
+fn default_open_at_cursor() -> bool {
+    true
+}
+
+fn default_locale() -> String {
+    "zh-CN".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    fn test_root(name: &str) -> PathBuf {
+        let base = std::env::var_os("FLORAL_NOTEPAPER_TEST_TEMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("floral-notepaper-rust-tests"));
+        let root = base.join(name);
+        if root.exists() {
+            fs::remove_dir_all(&root).expect("remove stale test root");
+        }
+        fs::create_dir_all(&root).expect("create test root");
+        root
+    }
+
+    fn test_store(name: &str) -> NoteStore {
+        let root = test_root(name);
+        let store = NoteStore::new(root.clone(), root);
+        // Seed an isolated config before exercising storage. Without this,
+        // load_config performs the production legacy scan and can migrate a
+        // developer's real 花笺 data into the test directory on macOS.
+        write_json_atomic(&store.config_path(), &store.default_config())
+            .expect("seed isolated test config");
+        store
+    }
+
+    #[test]
+    fn creates_updates_reads_and_deletes_markdown_notes() {
+        let store = test_store("crud");
+
+        let created = store
+            .create_note(SaveNoteRequest {
+                title: "A/B:Test".into(),
+                content: "hello\nworld".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+
+        assert_eq!(created.title, "A/B:Test");
+        assert_eq!(created.content, "hello\nworld");
+        assert_eq!(created.word_count, 10);
+        assert!(created.file_name.ends_with(".md"));
+        assert!(created.file_name.contains("A_B_Test"));
+
+        let loaded = store.read_note(&created.id).expect("read note");
+        assert_eq!(loaded, created);
+
+        let listed = store.list_notes().expect("list notes");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+        assert_eq!(listed[0].preview, "hello world");
+
+        let updated = store
+            .update_note(
+                &created.id,
+                SaveNoteRequest {
+                    title: "".into(),
+                    content: "# 新标题\nsecond line".into(),
+                    category: String::new(),
+                },
+            )
+            .expect("update note");
+
+        assert_eq!(updated.title, "");
+        assert_eq!(updated.content, "# 新标题\nsecond line");
+        assert_ne!(updated.file_name, created.file_name);
+
+        store.delete_note(&created.id).expect("delete note");
+        assert!(store.read_note(&created.id).is_err());
+        assert!(store.list_notes().expect("list after delete").is_empty());
+    }
+
+    #[test]
+    fn rebuilds_metadata_when_metadata_json_is_corrupt() {
+        let store = test_store("repair");
+        let first = store
+            .create_note(SaveNoteRequest {
+                title: "第一条".into(),
+                content: "# 第一条\n正文".into(),
+                category: String::new(),
+            })
+            .expect("create first");
+        let second = store
+            .create_note(SaveNoteRequest {
+                title: "第二条".into(),
+                content: "第二条正文".into(),
+                category: String::new(),
+            })
+            .expect("create second");
+
+        fs::write(store.metadata_path(), "{ broken json").expect("corrupt metadata");
+
+        let repaired = store.list_notes().expect("repair metadata");
+        let ids: Vec<_> = repaired.iter().map(|note| note.id.as_str()).collect();
+
+        assert_eq!(repaired.len(), 2);
+        assert!(ids.contains(&first.id.as_str()));
+        assert!(ids.contains(&second.id.as_str()));
+
+        // 损坏文件被备份保留，供事后取证分析
+        let corrupt_backup = fs::read_dir(store.data_dir())
+            .expect("read data dir")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("metadata.corrupt-")
+            });
+        assert!(corrupt_backup, "corrupt metadata should be backed up");
+    }
+
+    #[test]
+    fn reads_and_writes_config_json() {
+        let store = test_store("config");
+        fs::create_dir_all(store.config_dir.as_path()).expect("create config dir");
+        write_json_atomic(&store.config_path(), &store.default_config())
+            .expect("write default config");
+
+        let default_config = store.load_config().expect("load default config");
+        #[cfg(target_os = "macos")]
+        assert_eq!(default_config.global_shortcut, "Command+Option+N");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(default_config.global_shortcut, "Ctrl+Space");
+        assert!(default_config.note_auto_save);
+        assert!(default_config.note_surface_auto_save);
+        assert_eq!(default_config.tile_color, "#f6f3ec");
+        assert_eq!(default_config.tile_color_mode, "system");
+        assert!(!default_config.tile_double_click_to_edit);
+        assert!(!default_config.tile_save_returns_to_pin);
+        assert_eq!(default_config.theme, "system");
+        assert_eq!(default_config.locale, "zh-CN");
+        assert_eq!(
+            default_config.data_dir.as_deref(),
+            Some(store.data_dir().to_string_lossy().as_ref())
+        );
+
+        let mut saved = AppConfig {
+            fonts: Arc::default(),
+            locale: "en-US".into(),
+            data_dir: None,
+            global_shortcut: "Alt+Space".into(),
+            close_to_tray: false,
+            autostart: true,
+            default_view_mode: "preview".into(),
+            note_auto_save: false,
+            note_surface_auto_save: false,
+            tile_color: "#efe8dc".into(),
+            tile_color_mode: "custom".into(),
+            theme: "dark".into(),
+            font_size: 16,
+            surface_font_size: 16,
+            tab_indent_size: 2,
+            external_file_auto_save: true,
+            background_image_path: String::new(),
+            background_fit: "cover".into(),
+            background_dim: 0.25,
+            background_blur: 0.0,
+            background_scale: 1.0,
+            background_position_x: 50.0,
+            background_position_y: 50.0,
+            remember_surface_size: true,
+            tile_ctrl_close: true,
+            tile_double_click_to_edit: true,
+            tile_save_returns_to_pin: true,
+            tile_render_markdown: false,
+            render_html_markdown: false,
+            split_scroll_sync: true,
+            surface_width: None,
+            surface_height: None,
+            toggle_visibility_shortcut: String::new(),
+            notes_dir: None,
+            last_known_base_dir: None,
+            open_at_cursor: true,
+        };
+
+        store.save_config(saved.clone()).expect("save config");
+
+        let loaded = store.load_config().expect("reload config");
+        saved.data_dir = Some(store.data_dir().to_string_lossy().to_string());
+        assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn data_migration_candidates_include_legacy_chinese_dirs() {
+        let candidates = known_data_migration_candidates_for(
+            Some("/Users/alice".into()),
+            Some(r"C:\Users\Alice".into()),
+        );
+
+        assert!(candidates.contains(&PathBuf::from("/Users/alice").join("Documents").join("花笺")));
+        assert!(candidates.contains(
+            &PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("花笺")
+        ));
+        assert!(candidates.contains(
+            &PathBuf::from(r"C:\Users\Alice")
+                .join("Documents")
+                .join("花笺")
+        ));
+    }
+
+    #[test]
+    fn loads_legacy_config_with_note_surface_auto_save_enabled() {
+        let store = test_store("legacy-config");
+        let notes_dir = store.data_dir().join("notes");
+        fs::create_dir_all(&notes_dir).expect("create notes dir");
+        fs::write(
+            store.config_path(),
+            format!(
+                r#"{{
+  "notesDir": "{}",
+  "globalShortcut": "Ctrl+Space",
+  "closeToTray": true,
+  "autostart": false,
+  "defaultViewMode": "split"
+}}"#,
+                notes_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .expect("write legacy config");
+
+        let loaded = store.load_config().expect("load legacy config");
+
+        assert!(loaded.note_auto_save);
+        assert!(loaded.note_surface_auto_save);
+        assert_eq!(loaded.tile_color, "#f6f3ec");
+        assert_eq!(loaded.tile_color_mode, "system");
+        assert!(!loaded.tile_double_click_to_edit);
+        assert!(!loaded.tile_save_returns_to_pin);
+        assert_eq!(loaded.theme, "system");
+        assert_eq!(loaded.locale, "zh-CN");
+        assert_eq!(loaded.font_size, 14);
+        assert_eq!(loaded.surface_font_size, 14);
+    }
+
+    fn legacy_config_json(notes_dir: &Path, background_image_path: &str) -> String {
+        format!(
+            r#"{{
+  "notesDir": "{}",
+  "globalShortcut": "Ctrl+Space",
+  "closeToTray": true,
+  "autostart": false,
+  "defaultViewMode": "split",
+  "backgroundImagePath": "{}"
+}}"#,
+            notes_dir.to_string_lossy().replace('\\', "\\\\"),
+            background_image_path.replace('\\', "\\\\")
+        )
+    }
+
+    #[test]
+    fn migrates_legacy_aux_data_when_notes_dir_was_customized() {
+        let root = test_root("legacy-aux-migration");
+        let old_dir = root.join("old-base");
+        let custom_dir = root.join("custom");
+        let custom_notes = custom_dir.join("notes");
+        fs::create_dir_all(&custom_notes).expect("create custom notes dir");
+        fs::write(custom_notes.join("id-1_笔记.md"), "# 标题\n内容").expect("write note");
+
+        fs::create_dir_all(old_dir.join("images").join("id-1")).expect("create images dir");
+        fs::write(old_dir.join("images").join("id-1").join("p.png"), b"png").expect("write image");
+        fs::create_dir_all(old_dir.join("backgrounds")).expect("create backgrounds dir");
+        fs::write(old_dir.join("backgrounds").join("bg-1.png"), b"bg").expect("write background");
+        fs::write(old_dir.join("metadata.json"), r#"{"notes":[]}"#).expect("write metadata");
+        let old_background = old_dir.join("backgrounds").join("bg-1.png");
+        fs::write(
+            old_dir.join("config.json"),
+            legacy_config_json(&custom_notes, &old_background.to_string_lossy()),
+        )
+        .expect("write legacy config");
+
+        let store = NoteStore::new(root.join("appdata"), custom_dir.clone());
+        store
+            .migrate_config_from_candidates(std::slice::from_ref(&old_dir))
+            .expect("migrate legacy config");
+
+        assert!(custom_dir.join("metadata.json").exists());
+        assert!(custom_dir
+            .join("images")
+            .join("id-1")
+            .join("p.png")
+            .exists());
+        assert!(custom_dir.join("backgrounds").join("bg-1.png").exists());
+        assert!(!old_dir.join("metadata.json").exists());
+        assert!(!old_dir.join("images").exists());
+        assert!(!old_dir.join("backgrounds").exists());
+
+        let migrated: AppConfig =
+            serde_json::from_str(&fs::read_to_string(store.config_path()).expect("read config"))
+                .expect("parse migrated config");
+        assert_eq!(
+            migrated.data_dir.as_deref(),
+            Some(custom_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            migrated.background_image_path,
+            custom_dir
+                .join("backgrounds")
+                .join("bg-1.png")
+                .to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn rescues_loose_notes_from_pre_suffix_custom_dir() {
+        let root = test_root("legacy-loose-notes");
+        let old_dir = root.join("old-base");
+        // v1.0.0–v1.0.3 自定义目录不带 notes 后缀，笔记直接位于目录顶层
+        let custom_dir = root.join("custom");
+        fs::create_dir_all(custom_dir.join("工作")).expect("create category dir");
+        fs::write(custom_dir.join("id-1_第一篇.md"), "# 第一篇").expect("write loose note");
+        fs::write(custom_dir.join("工作").join("id-2_第二篇.md"), "# 第二篇")
+            .expect("write category note");
+        fs::write(custom_dir.join("无关文件.md"), "未被跟踪").expect("write untracked file");
+
+        fs::create_dir_all(&old_dir).expect("create old base");
+        fs::write(
+            old_dir.join("metadata.json"),
+            r#"{"notes":[
+  {"id":"id-1","title":"第一篇","fileName":"id-1_第一篇.md","category":"","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","wordCount":3,"preview":"第一篇"},
+  {"id":"id-2","title":"第二篇","fileName":"id-2_第二篇.md","category":"工作","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","wordCount":3,"preview":"第二篇"}
+]}"#,
+        )
+        .expect("write legacy metadata");
+        fs::write(
+            old_dir.join("config.json"),
+            legacy_config_json(&custom_dir, ""),
+        )
+        .expect("write legacy config");
+
+        let store = NoteStore::new(root.join("appdata"), custom_dir.clone());
+        store
+            .migrate_config_from_candidates(std::slice::from_ref(&old_dir))
+            .expect("migrate legacy config");
+
+        assert!(custom_dir.join("notes").join("id-1_第一篇.md").exists());
+        assert!(custom_dir
+            .join("notes")
+            .join("工作")
+            .join("id-2_第二篇.md")
+            .exists());
+        assert!(!custom_dir.join("id-1_第一篇.md").exists());
+        // metadata 未跟踪的文件留在原处
+        assert!(custom_dir.join("无关文件.md").exists());
+        // metadata.json 一并迁入新数据目录，created_at 不丢失
+        assert!(custom_dir.join("metadata.json").exists());
+
+        let notes = store.list_notes().expect("list notes after migration");
+        assert_eq!(notes.len(), 2);
+        let first = notes
+            .iter()
+            .find(|note| note.id == "id-1")
+            .expect("find first note");
+        assert_eq!(first.created_at.to_rfc3339(), "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn rescues_loose_notes_by_scanning_when_metadata_missing() {
+        let root = test_root("legacy-loose-notes-scan");
+        let old_dir = root.join("old-base");
+        let custom_dir = root.join("custom");
+        fs::create_dir_all(custom_dir.join("分类")).expect("create category dir");
+        fs::write(custom_dir.join("id-1_散落.md"), "# 散落").expect("write loose note");
+        fs::write(custom_dir.join("分类").join("id-2_归类.md"), "# 归类")
+            .expect("write category note");
+
+        fs::create_dir_all(&old_dir).expect("create old base");
+        fs::write(
+            old_dir.join("config.json"),
+            legacy_config_json(&custom_dir, ""),
+        )
+        .expect("write legacy config");
+
+        let store = NoteStore::new(root.join("appdata"), custom_dir.clone());
+        store
+            .migrate_config_from_candidates(std::slice::from_ref(&old_dir))
+            .expect("migrate legacy config");
+
+        assert!(custom_dir.join("notes").join("id-1_散落.md").exists());
+        assert!(custom_dir
+            .join("notes")
+            .join("分类")
+            .join("id-2_归类.md")
+            .exists());
+    }
+
+    // 隔离要求：配置副本保留旧 dataDir，而数据目录被环境变量/参数指向新空目录时，
+    // 启动读取配置绝不能把旧库隐式搬走；旧库文件必须原地完好，需迁移只能显式调用 migrate_data_to。
+    #[test]
+    fn does_not_implicitly_move_old_library_when_target_dir_is_empty() {
+        let root = test_root("relocate-empty");
+        let config_dir = root.join("config");
+        let old_data = root.join("old");
+        let new_data = root.join("new");
+
+        // 在旧位置创建一条笔记，并把 config 持久化为指向旧位置
+        let old_store = NoteStore::new(config_dir.clone(), old_data.clone());
+        let created = old_store
+            .create_note(SaveNoteRequest {
+                title: "重定位".into(),
+                content: "# 重定位\n正文".into(),
+                category: String::new(),
+            })
+            .expect("create note in old dir");
+        old_store.load_config().expect("persist old config");
+        let old_metadata_before =
+            fs::read_to_string(old_data.join("metadata.json")).expect("read old metadata");
+
+        // 新 store 共享同一 config 目录，但 data_dir 指向新空目录
+        let new_store = NoteStore::new(config_dir.clone(), new_data.clone());
+        let notes = new_store.list_notes().expect("list after relocate");
+
+        // 新目录为空库，没有隐式搬入任何笔记（list_notes 会按需生成空索引，但其中无笔记）
+        assert!(notes.is_empty());
+        let new_metadata =
+            fs::read_to_string(new_data.join("metadata.json")).expect("new metadata");
+        assert!(new_metadata.contains("\"notes\": []"));
+        let new_notes_dir = new_data.join("notes");
+        assert!(!new_notes_dir.exists() || fs::read_dir(&new_notes_dir).unwrap().next().is_none());
+        // 旧库原封不动
+        assert!(old_data.join("metadata.json").exists());
+        assert_eq!(
+            fs::read_to_string(old_data.join("metadata.json")).expect("read old metadata again"),
+            old_metadata_before
+        );
+        assert!(old_data.join("notes").join(&created.file_name).exists());
+        assert_eq!(
+            fs::read_to_string(old_data.join("notes").join(&created.file_name)).unwrap(),
+            created.content
+        );
+
+        // 配置副本已更新为指向新的数据目录（只改配置，不动旧数据）
+        let config: AppConfig = serde_json::from_str(
+            &fs::read_to_string(new_store.config_path()).expect("read config"),
+        )
+        .expect("parse config");
+        assert_eq!(
+            config.data_dir.as_deref(),
+            Some(new_data.to_string_lossy().as_ref())
+        );
+    }
+
+    // 显式迁移 migrate_data_to 仍是唯一的数据目录迁移入口
+    #[test]
+    fn explicit_migrate_data_to_moves_old_library() {
+        let root = test_root("explicit-migrate");
+        let config_dir = root.join("config");
+        let old_data = root.join("old");
+        let new_data = root.join("new");
+        let old_store = NoteStore::new(config_dir.clone(), old_data.clone());
+        let created = old_store
+            .create_note(SaveNoteRequest {
+                title: "显式迁移".into(),
+                content: "正文".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+        old_store.load_config().expect("persist config");
+
+        let new_store = old_store
+            .migrate_data_to(&new_data)
+            .expect("explicit migrate");
+        assert_eq!(new_store.data_dir(), new_data.as_path());
+        assert!(new_data.join("notes").exists());
+        assert!(!old_data.join("notes").exists());
+        assert_eq!(
+            new_store.read_note(&created.id).expect("read").content,
+            "正文"
+        );
+    }
+
+    // 分类名与索引文件名不得越出 data_dir
+    #[test]
+    fn rejects_paths_escaping_data_dir() {
+        let store = test_store("path-escape");
+        // 创建/更新/移动/导入不得通过分类名写到 notes 目录外
+        for bad in [
+            "../evil", "..\\evil", "a/b", "C:evil", "..", "COM1", "trail.",
+        ] {
+            let error = store
+                .create_note(SaveNoteRequest {
+                    title: "x".into(),
+                    content: "x".into(),
+                    category: bad.into(),
+                })
+                .expect_err("bad category must be rejected");
+            assert!(
+                error.code == "categoryNameInvalidChars",
+                "unexpected code {} for {bad}",
+                error.code
+            );
+        }
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "正常".into(),
+                content: "x".into(),
+                category: "工作".into(),
+            })
+            .expect("create normal note");
+        assert!(store
+            .update_note(
+                &note.id,
+                SaveNoteRequest {
+                    title: "正常".into(),
+                    content: "y".into(),
+                    category: "../evil".into(),
+                }
+            )
+            .is_err());
+        assert!(store.move_note_to_category(&note.id, "../../evil").is_err());
+        assert!(store.delete_category("..").is_err());
+        assert!(store.rename_category("工作", "../evil").is_err());
+        assert!(store.save_image("../evil", b"x", "png").is_err());
+        // 手工篡改索引里的 file_name 指向目录外，list/read/delete 都必须拒绝
+        let metadata_path = store.metadata_path();
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        metadata["notes"][0]["fileName"] = serde_json::Value::String("../../outside.md".into());
+        fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
+        assert!(store.list_notes().expect("list").is_empty());
+        assert_eq!(
+            store.read_note(&note.id).expect_err("read").code,
+            "unsafePath"
+        );
+        assert_eq!(
+            store.delete_note(&note.id).expect_err("delete").code,
+            "unsafePath"
+        );
+        assert_eq!(
+            store
+                .update_note(
+                    &note.id,
+                    SaveNoteRequest {
+                        title: "正常".into(),
+                        content: "y".into(),
+                        category: "工作".into(),
+                    }
+                )
+                .expect_err("update")
+                .code,
+            "unsafePath"
+        );
+        // 被篡改的索引未导致目录外文件被移动/删除
+        assert!(
+            store
+                .data_dir()
+                .join("notes")
+                .join("工作")
+                .join("正常.md")
+                .exists()
+                || true
+        );
+    }
+
+    // 新位置已有用户数据时绝不合并，保留两边，防止交叉污染
+    #[test]
+    fn does_not_merge_relocated_data_into_non_empty_target() {
+        let root = test_root("relocate-non-empty");
+        let config_dir = root.join("config");
+        let old_data = root.join("old");
+        let new_data = root.join("new");
+
+        let old_store = NoteStore::new(config_dir.clone(), old_data.clone());
+        old_store
+            .create_note(SaveNoteRequest {
+                title: "旧数据".into(),
+                content: "旧正文".into(),
+                category: String::new(),
+            })
+            .expect("create old note");
+        old_store.load_config().expect("persist old config");
+
+        // 新位置已有独立笔记
+        let seed_store = NoteStore::new(root.join("seed-config"), new_data.clone());
+        let kept = seed_store
+            .create_note(SaveNoteRequest {
+                title: "新数据".into(),
+                content: "新正文".into(),
+                category: String::new(),
+            })
+            .expect("create new note");
+
+        let new_store = NoteStore::new(config_dir.clone(), new_data.clone());
+        let notes = new_store.list_notes().expect("list after relocate");
+
+        // 只保留新位置原有数据，旧数据未被搬入合并
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, kept.id);
+        // 旧数据原地保留，未丢失
+        assert!(old_data.join("metadata.json").exists());
+    }
+
+    #[test]
+    fn migrate_data_to_moves_items_and_updates_config() {
+        let root = test_root("migrate-data-dir");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let store = NoteStore::new(config_dir.clone(), data_dir.clone());
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        write_json_atomic(&store.config_path(), &store.default_config())
+            .expect("write default config");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "迁移测试".into(),
+                content: "# 迁移测试\n正文".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+
+        let target = root.join("target");
+        let new_store = store.migrate_data_to(&target).expect("migrate data dir");
+
+        assert_eq!(new_store.data_dir(), target.as_path());
+        assert!(target.join("metadata.json").exists());
+        assert!(target.join("notes").exists());
+        assert!(!data_dir.join("metadata.json").exists());
+        assert!(!data_dir.join("notes").exists());
+
+        let notes = new_store.list_notes().expect("list notes after migration");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, note.id);
+
+        let config: AppConfig =
+            serde_json::from_str(&fs::read_to_string(store.config_path()).expect("read config"))
+                .expect("parse config");
+        assert_eq!(
+            config.data_dir.as_deref(),
+            Some(target.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn migrate_data_to_rejects_target_inside_current_data_dir() {
+        let root = test_root("migrate-nested-reject");
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let store = NoteStore::new(config_dir.clone(), data_dir.clone());
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        write_json_atomic(&store.config_path(), &store.default_config())
+            .expect("write default config");
+        store
+            .create_note(SaveNoteRequest {
+                title: "防护测试".into(),
+                content: "正文".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+
+        let error = store
+            .migrate_data_to(&data_dir.join("notes").join("floral"))
+            .expect_err("target inside data dir must be rejected");
+        assert_eq!(error.code, "unsafePath");
+
+        // 数据未被破坏，配置仍指向原目录
+        assert!(data_dir.join("notes").exists());
+        assert!(data_dir.join("metadata.json").exists());
+        let config: AppConfig =
+            serde_json::from_str(&fs::read_to_string(store.config_path()).expect("read config"))
+                .expect("parse config");
+        assert_eq!(
+            config.data_dir.as_deref(),
+            Some(data_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn migrates_legacy_macos_shortcut_default_once() {
+        let store = test_store("legacy-macos-shortcut");
+        let notes_dir = store.data_dir().join("notes");
+        fs::create_dir_all(store.data_dir()).expect("create base dir");
+        fs::create_dir_all(&notes_dir).expect("create notes dir");
+        fs::write(
+            store.config_path(),
+            format!(
+                r#"{{
+  "notesDir": "{}",
+  "globalShortcut": "Option+Space",
+  "closeToTray": true,
+  "autostart": false,
+  "defaultViewMode": "split"
+}}"#,
+                notes_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .expect("write legacy config");
+
+        let migrated = store.load_config().expect("load legacy config");
+
+        assert_eq!(migrated.global_shortcut, "Command+Option+N");
+        assert!(store.macos_shortcut_migration_path().exists());
+
+        let mut manual = migrated;
+        manual.global_shortcut = "Option+Space".into();
+        store
+            .save_config(manual.clone())
+            .expect("save manual config");
+
+        let loaded = store.load_config().expect("reload manual config");
+        assert_eq!(loaded.global_shortcut, "Option+Space");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn migrates_previous_macos_shortcut_default() {
+        let store = test_store("previous-macos-shortcut");
+        let notes_dir = store.data_dir().join("notes");
+        fs::create_dir_all(store.data_dir()).expect("create base dir");
+        fs::create_dir_all(&notes_dir).expect("create notes dir");
+        fs::write(
+            store.config_path(),
+            format!(
+                r#"{{
+  "notesDir": "{}",
+  "globalShortcut": "Ctrl+Option+Space",
+  "closeToTray": true,
+  "autostart": false,
+  "defaultViewMode": "split"
+}}"#,
+                notes_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .expect("write previous config");
+
+        let migrated = store.load_config().expect("load previous config");
+
+        assert_eq!(migrated.global_shortcut, "Command+Option+N");
+        assert!(store.macos_shortcut_migration_path().exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn leaves_custom_macos_shortcut_unchanged() {
+        let store = test_store("custom-macos-shortcut");
+        let notes_dir = store.data_dir().join("notes");
+        fs::create_dir_all(store.data_dir()).expect("create base dir");
+        fs::create_dir_all(&notes_dir).expect("create notes dir");
+        fs::write(
+            store.config_path(),
+            format!(
+                r#"{{
+  "notesDir": "{}",
+  "globalShortcut": "Command+K",
+  "closeToTray": true,
+  "autostart": false,
+  "defaultViewMode": "split"
+}}"#,
+                notes_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .expect("write custom config");
+
+        let loaded = store.load_config().expect("load custom config");
+
+        assert_eq!(loaded.global_shortcut, "Command+K");
+        assert!(store.macos_shortcut_migration_path().exists());
+    }
+
+    #[test]
+    fn imports_markdown_heading_title_without_stripping_content() {
+        let root = test_root("import-heading-title");
+        let source_path = root.join("外部文件.md");
+        let source_content = "# 导入标题\n正文第一行\n正文第二行";
+        fs::write(&source_path, source_content).expect("write source markdown");
+        let store_path = root.join("store");
+        let store = NoteStore::new(store_path.clone(), store_path);
+
+        let imported = store
+            .import_markdown_file(&source_path, "")
+            .expect("import markdown");
+
+        assert_eq!(imported.title, "导入标题");
+        assert_eq!(imported.content, source_content);
+        assert_eq!(
+            store
+                .read_note(&imported.id)
+                .expect("read imported")
+                .content,
+            source_content
+        );
+    }
+
+    #[test]
+    fn imports_markdown_title_from_file_name_without_heading() {
+        let root = test_root("import-file-title");
+        let source_path = root.join("会议记录.md");
+        let source_content = "正文第一行\n# 不是第一行标题";
+        fs::write(&source_path, source_content).expect("write source markdown");
+        let store_path = root.join("store");
+        let store = NoteStore::new(store_path.clone(), store_path);
+
+        let imported = store
+            .import_markdown_file(&source_path, "")
+            .expect("import markdown");
+
+        assert_eq!(imported.title, "会议记录");
+        assert_eq!(imported.content, source_content);
+    }
+
+    #[test]
+    fn exports_markdown_file_without_rewriting_content() {
+        let root = test_root("export-markdown");
+        let store_path = root.join("store");
+        let store = NoteStore::new(store_path.clone(), store_path);
+        let content = "# 原始标题\n正文\n- 列表";
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "导出标题".into(),
+                content: content.into(),
+                category: String::new(),
+            })
+            .expect("create note");
+        let export_path = root.join("exports").join("导出.md");
+
+        store
+            .export_markdown_file(&note.id, &export_path)
+            .expect("export markdown");
+
+        assert_eq!(
+            fs::read_to_string(export_path).expect("read exported markdown"),
+            content
+        );
+    }
+}

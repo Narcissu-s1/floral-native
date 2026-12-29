@@ -1,0 +1,22 @@
+target/
+dist/
+/qa/runs/
+Cargo.lock.orig
+*.pdb
+__pycache__/
+*.py[cod]
+
+# 本地文档只收录使用指南和示例截图
+/docs/*
+!/docs/images/
+!/docs/markdown.md
+
+# 个人笔记、配置与备份
+/data/
+/notes/
+/config/
+/config.json
+/metadata.json
+*.zip
+.env
+.env.*

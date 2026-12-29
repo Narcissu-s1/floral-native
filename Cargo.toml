@@ -1,0 +1,70 @@
+[package]
+name = "floral-native"
+version = "0.3.7"
+edition = "2021"
+description = "花笺 Native · Windows 原生 Markdown 笔记应用"
+repository = "https://github.com/Narcissu-s1/floral-native"
+license = "MIT"
+
+[dependencies]
+# 笔记数据与配置的 JSON 序列化
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+# 笔记时间戳（UTC，带 serde 支持）
+chrono = { version = "0.4", features = ["serde"] }
+# 笔记 ID 生成（v4 UUID，带 serde 支持）
+uuid = { version = "1", features = ["v4", "serde"] }
+# 删除笔记时移入回收站
+trash = "5"
+# 标准用户目录定位
+dirs = "7"
+# Markdown 解析（预览模块使用）。
+# 关闭默认特性：默认的 getopts 仅用于示例程序，html 特性依赖的
+# pulldown-cmark-escape 不在本机离线缓存中；预览只需事件与源码区间。
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# 公式排版：LaTeX -> DisplayList -> 位图（内嵌 KaTeX 字体）
+ratex-types = "0.1.16"
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+# 预览与界面图标共用 SVG 栅格化依赖。
+resvg = { version = "0.50.0", default-features = false }
+usvg = { version = "0.50.0", default-features = false }
+tiny-skia = "0.12"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+zip = { version = "4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# 统一开启各模块需要的 Win32 功能，避免各自反复改 Cargo.toml
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
