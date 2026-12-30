@@ -39,6 +39,7 @@ pub struct InlineStyle {
     pub code: bool,
     /// `<mark>` 高亮底色
     pub mark: bool,
+    pub background: Option<u32>,
     /// 文字颜色（`0xRRGGBB`）；None 使用主题默认色
     pub color: Option<u32>,
     /// 链接内文字（链接色 + 下划线）
@@ -55,14 +56,13 @@ impl InlineStyle {
 /// 行内节点。
 #[derive(Clone, Debug)]
 pub enum Inline {
+    SummaryMarker,
     /// 普通文本（带叠加后的样式）。
     Text { text: String, style: InlineStyle },
-    /// 行内代码。
-    Code(String),
     /// 任务标记：`offset` 为源文中 `[` 的字节位置，`checked` 为当前是否勾选。
     Task { offset: usize, checked: bool },
     /// 行内公式（LaTeX 源码，已去掉定界符）。
-    Math { tex: String },
+    Math { tex: String, display: Option<Range<usize>> },
     /// HTML 内部可折叠的空白，按空格处理。
     SoftBreak,
     /// 硬换行。
@@ -70,6 +70,7 @@ pub enum Inline {
     /// 图片。
     Image {
         src: String,
+        link: Option<String>,
         alt: String,
         /// HTML `<img width>` 给出的宽度（逻辑像素）。
         width: Option<u32>,
@@ -116,9 +117,9 @@ pub enum BlockKind {
     /// 段落。
     Para(Vec<Inline>),
     /// 标题（1..=6）。
-    Heading { level: u8, inlines: Vec<Inline> },
+    Heading { level: u8, id: Option<String>, inlines: Vec<Inline> },
     /// 围栏或缩进代码块。
-    Code { lang: String, text: String },
+    Code { lang: String, text: String, line_offsets: Vec<usize> },
     /// 引用块；`alert` 非空时为提醒块。
     Quote {
         alert: Option<AlertKind>,
@@ -135,6 +136,7 @@ pub enum BlockKind {
         aligns: Vec<Align>,
         head: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
+        row_offsets: Vec<usize>,
     },
     /// 分隔线。
     Rule,
@@ -161,15 +163,13 @@ pub struct Block {
 /// 启用与网页原版等价的一组扩展：表格、删除线、任务列表、脚注、公式、GFM 提醒块。
 /// `allow_html` 为 true 时，HTML 块与内联 HTML 交给 `html` 子模块按安全白名单转换。
 pub fn parse_markdown(source: &str, allow_html: bool) -> Vec<Block> {
-    let mut opts = Options::ENABLE_TABLES
+    let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH
-        | Options::ENABLE_GFM;
-    if allow_html {
-        opts |= Options::ENABLE_HEADING_ATTRIBUTES;
-    }
+        | Options::ENABLE_GFM
+        | Options::ENABLE_HEADING_ATTRIBUTES;
     let events: Vec<(Event, Range<usize>)> =
         Parser::new_ext(source, opts).into_offset_iter().collect();
     let mut parser = EventParser {
@@ -179,6 +179,39 @@ pub fn parse_markdown(source: &str, allow_html: bool) -> Vec<Block> {
         pos: 0,
     };
     parser.blocks(Stop::Root)
+}
+
+fn paragraph(start: usize, end: usize, inlines: Vec<Inline>) -> Vec<Block> {
+    if !inlines.iter().any(|i| matches!(i, Inline::Math { display: Some(_), .. })) {
+        return vec![Block { start, end, kind: BlockKind::Para(inlines) }];
+    }
+    let mut blocks = Vec::new();
+    let mut text = Vec::new();
+    let mut cursor = start;
+    for inline in inlines {
+        match inline {
+            Inline::Math { tex, display: Some(range) } => {
+                if matches!(text.last(), Some(Inline::HardBreak)) {
+                    text.pop();
+                }
+                if !text.is_empty() {
+                    blocks.push(Block {
+                        start: cursor,
+                        end: range.start,
+                        kind: BlockKind::Para(std::mem::take(&mut text)),
+                    });
+                }
+                cursor = range.end;
+                blocks.push(Block { start: range.start, end: cursor, kind: BlockKind::Math { tex } });
+            }
+            Inline::HardBreak if text.is_empty() => {}
+            other => text.push(other),
+        }
+    }
+    if !text.is_empty() {
+        blocks.push(Block { start: cursor, end, kind: BlockKind::Para(text) });
+    }
+    blocks
 }
 
 /// 解析停止条件。
@@ -283,11 +316,7 @@ impl<'a> EventParser<'a> {
                     let inlines = self.inlines(Stop::Inline, InlineStyle::default());
                     if !inlines.is_empty() {
                         let end = self.prev_end();
-                        out.push(Block {
-                            start,
-                            end,
-                            kind: BlockKind::Para(inlines),
-                        });
+                        out.extend(paragraph(start, end, inlines));
                     }
                     if self.pos == self.events.len() {
                         break;
@@ -309,13 +338,9 @@ impl<'a> EventParser<'a> {
             Tag::Paragraph => {
                 let inlines = self.inlines(Stop::Paragraph, InlineStyle::default());
                 let end = self.prev_end();
-                Some(vec![Block {
-                    start: range.start,
-                    end,
-                    kind: BlockKind::Para(inlines),
-                }])
+                Some(paragraph(range.start, end, inlines))
             }
-            Tag::Heading { level, .. } => {
+            Tag::Heading { level, id, .. } => {
                 let inlines = self.inlines(Stop::Heading, InlineStyle::default());
                 let end = self.prev_end();
                 Some(vec![Block {
@@ -323,6 +348,7 @@ impl<'a> EventParser<'a> {
                     end,
                     kind: BlockKind::Heading {
                         level: *level as u8,
+                        id: id.as_ref().map(|v| v.to_string()),
                         inlines,
                     },
                 }])
@@ -336,11 +362,21 @@ impl<'a> EventParser<'a> {
                 };
                 self.pos += 1;
                 let mut text = String::new();
+                let mut line_offsets = Vec::new();
                 let mut end = range.end;
                 while let Some((event, r)) = self.peek() {
                     end = r.end;
                     match event {
-                        Event::Text(chunk) => text.push_str(chunk),
+                        Event::Text(chunk) => {
+                            let mut offset = r.start;
+                            for part in chunk.split_inclusive('\n') {
+                                if text.is_empty() || text.ends_with('\n') {
+                                    line_offsets.push(offset);
+                                }
+                                text.push_str(part);
+                                offset += part.len();
+                            }
+                        }
                         Event::End(TagEnd::CodeBlock) => {
                             self.pos += 1;
                             break;
@@ -352,7 +388,7 @@ impl<'a> EventParser<'a> {
                 Some(vec![Block {
                     start: range.start,
                     end,
-                    kind: BlockKind::Code { lang, text },
+                    kind: BlockKind::Code { lang, text, line_offsets },
                 }])
             }
             Tag::BlockQuote(kind) => {
@@ -425,13 +461,15 @@ impl<'a> EventParser<'a> {
                 self.pos += 1;
                 let mut head: Vec<Vec<Inline>> = Vec::new();
                 let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
-                while let Some((event, _)) = self.peek() {
+                let mut row_offsets = Vec::new();
+                while let Some((event, r)) = self.peek() {
                     match event {
                         Event::Start(Tag::TableHead) => {
                             self.pos += 1;
                             head = self.table_cells(Stop::TableHead);
                         }
                         Event::Start(Tag::TableRow) => {
+                            row_offsets.push(r.start);
                             self.pos += 1;
                             let row = self.table_cells(Stop::TableRow);
                             rows.push(row);
@@ -447,7 +485,7 @@ impl<'a> EventParser<'a> {
                 Some(vec![Block {
                     start: range.start,
                     end,
-                    kind: BlockKind::Table { aligns, head, rows },
+                    kind: BlockKind::Table { aligns, head, rows, row_offsets },
                 }])
             }
             Tag::FootnoteDefinition(label) => {
@@ -489,11 +527,7 @@ impl<'a> EventParser<'a> {
                 if inlines.is_empty() {
                     None
                 } else {
-                    Some(vec![Block {
-                        start,
-                        end,
-                        kind: BlockKind::Para(inlines),
-                    }])
+                    Some(paragraph(start, end, inlines))
                 }
             }
         }
@@ -660,6 +694,7 @@ impl<'a> EventParser<'a> {
                                 src,
                                 alt,
                                 width: None,
+                                link: html_stack.last().map_or(&style, |(_, s)| s).link_url.clone(),
                             });
                         }
                     }
@@ -694,14 +729,17 @@ impl<'a> EventParser<'a> {
                 Event::Code(code) => {
                     self.pos += 1;
                     if skip.is_none() {
-                        out.push(Inline::Code(code.to_string()));
+                        let mut code_style = html_stack.last().map_or(&style, |(_, s)| s).clone();
+                        code_style.code = true;
+                        out.push(Inline::Text { text: code.to_string(), style: code_style });
                     }
                 }
-                Event::InlineMath(tex) | Event::DisplayMath(tex) => {
+                Event::InlineMath(ref tex) | Event::DisplayMath(ref tex) => {
                     self.pos += 1;
                     if skip.is_none() {
                         out.push(Inline::Math {
                             tex: tex.to_string(),
+                            display: matches!(event, Event::DisplayMath(_)).then_some(range),
                         });
                     }
                 }

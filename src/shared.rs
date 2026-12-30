@@ -87,6 +87,12 @@ pub fn fonts() -> std::sync::Arc<crate::storage::FontFamilies> {
     config.lock().unwrap_or_else(|err| err.into_inner()).fonts.clone()
 }
 
+pub fn paragraph_gap() -> u32 {
+    CONFIG.get().map_or(10, |config| {
+        config.lock().unwrap_or_else(|err| err.into_inner()).paragraph_gap.min(32)
+    })
+}
+
 /// 注册一个顶级窗口。重复注册会被忽略。
 pub fn register(hwnd: HWND) {
     let raw = hwnd as isize;

@@ -118,6 +118,24 @@ fn task_offsets_point_to_left_bracket_in_source() {
 }
 
 #[test]
+fn list_and_summary_markers_do_not_depend_on_font_glyphs() {
+    let md = "- 父项\n  - [ ] 子任务\n    - [ ] 孙任务\n\n<details>\n<summary>摘要</summary>\n</details>\n";
+    let st = make_state(md, true, 480);
+    let doc = st.doc.as_ref().unwrap();
+    assert_eq!(doc.tasks.len(), 2);
+    assert!(doc.tasks[1].x > doc.tasks[0].x);
+    let mut ops = doc.blocks.iter().flat_map(|block| &block.ops);
+    assert!(ops.clone().any(|op| matches!(op,
+        layout::Op::RoundRect { x, y, w, h, color, stroke: 0, .. }
+        if w == h && *w > 0 && *color == st.theme().bamboo
+            && x + w <= doc.tasks[0].x && y + h <= doc.tasks[0].y
+    )), "父项前应绘制独立圆点");
+    assert!(ops.any(|op| matches!(op,
+        layout::Op::Icon { kind: crate::icons::IconKind::ChevronDown, .. }
+    )), "摘要前应绘制展开图标");
+}
+
+#[test]
 fn task_hit_test_maps_click_to_task_offset() {
     let st = make_state(TASK_SAMPLE, false, 600);
     let doc = st.doc.as_ref().unwrap();
@@ -204,7 +222,7 @@ fn parse_alerts_tables_and_html_sanitizing() {
         other => panic!("首块应为警告提醒，实际 {other:?}"),
     }
     match &blocks[1].kind {
-        BlockKind::Table { aligns, head, rows } => {
+        BlockKind::Table { aligns, head, rows, .. } => {
             assert_eq!(aligns.len(), 3);
             assert_eq!(head.len(), 3);
             assert_eq!(rows.len(), 1);
@@ -307,6 +325,7 @@ fn layout_produces_text_ops_for_each_block() {
         blocks: &block::parse_markdown(md, false),
         theme: &Theme::light(),
         font_size: 14,
+        paragraph_gap: 10,
         scale: 1.0,
         width: 480,
         base_dir: Path::new("."),
@@ -424,7 +443,7 @@ fn inline_code_gets_single_background_and_alerts_keep_fill() {
         .collect();
     assert_eq!(rects.len(), 1, "行内代码应只有一个底色块，实际 {rects:?}");
 
-    // 提醒块：背景圆角矩形仍是填充（stroke == 0），图标圆形为填充
+    // 提醒块的背景和矢量图标独立绘制。
     let alert_md = "> [!NOTE]\n> 提醒内容 `code`\n";
     let st = make_state(alert_md, false, 600);
     let doc = st.doc.as_ref().unwrap();
@@ -436,6 +455,10 @@ fn inline_code_gets_single_background_and_alerts_keep_fill() {
         )
     });
     assert!(alert_bg.is_some(), "提醒块背景应为填充型圆角矩形");
+    assert!(doc.blocks[0].ops.iter().any(|op| matches!(
+        op,
+        layout::Op::Icon { kind: crate::icons::IconKind::Info, .. }
+    )));
 }
 
 #[test]
@@ -464,4 +487,142 @@ fn scroll_target_and_visible_block_roundtrip() {
         vis_idx >= 38 && vis_idx <= 42,
         "可见块 {vis_idx} 应接近目标块 40"
     );
+}
+
+#[test]
+fn rich_lines_use_object_height_and_display_ranges() {
+    let md = "前文\n$$x+1$$\n后文\n\n上行\n$\\begin{pmatrix}a\\\\b\\\\c\\\\d\\end{pmatrix}$ 右侧\n下行";
+    let blocks = block::parse_markdown(md, false);
+    assert!(matches!(blocks[1].kind, BlockKind::Math { .. }));
+    assert_eq!(&md[blocks[1].start..blocks[1].end], "$$x+1$$");
+    let st = make_state(md, false, 360);
+    let doc = st.doc.as_ref().unwrap();
+    let display = &doc.blocks[1];
+    assert!(matches!(display.ops[0], layout::Op::Bitmap { x, w, .. } if (2*x+w-360).abs() <= 1));
+    let last = doc.blocks.last().unwrap();
+    let (top, bottom) = last.ops.iter().find_map(|op| match op {
+        layout::Op::Bitmap { y, h, .. } => Some((*y, y + h)),
+        _ => None,
+    }).unwrap();
+    assert!(last.ops.iter().any(|op| matches!(op, layout::Op::Text { text, y, style, .. }
+        if text == "上" && y + style.px <= top)));
+    assert!(last.ops.iter().any(|op| matches!(op, layout::Op::Text { text, y, .. }
+        if text == "下" && *y >= bottom)));
+}
+
+#[test]
+fn html_colors_and_link_targets_survive_layout() {
+    let md = r##"前 <span style="background-color:#ff0000">红色背景</span> / <span style="background-color:#0000ff">蓝色背景</span>
+
+[`代码`](#尾部) [链接](#不存在) [测试](file:///bad) [链接](https://example.org) [链接](#custom) [链接](#%E5%B0%BE%E9%83%A8)
+[链接](#fn-note) 脚注[^note] [链接](#unused)
+
+## 尾部
+
+## 显式标题 {#custom}
+
+[^note]: 定义"##;
+    let st = make_state(md, true, 500);
+    let doc = st.doc.as_ref().unwrap();
+    for color in [0xff0000, 0x0000ff] {
+        assert!(doc.blocks[0].ops.iter().any(|op| matches!(op,
+            layout::Op::RoundRect {color: c, ..} if *c == color)));
+    }
+    for target in ["#尾部", "#custom", "#fn-note", "https://example.org"] {
+        assert!(doc.links.iter().any(|l| l.url == target), "缺少 {target}");
+    }
+    assert!(doc.links.iter().all(|l| doc.targets.contains_key(&l.url) || super::web_link(&l.url)));
+}
+
+#[test]
+fn scroll_positions_inside_long_blocks() {
+    let rows = (0..100).map(|n| format!("内容{n}")).collect::<Vec<_>>();
+    for md in [
+        format!("- {}", rows.join("\n- ")),
+        format!("| 标题 |\n|---|\n| {} |", rows.join(" |\n| ")),
+        format!("~~~\n{}\n~~~", rows.join("\n")),
+    ] {
+        let mut st = make_state(&md, false, 320);
+        let mut last = 0;
+        for n in [20, 40, 60] {
+            let offset = md.find(&rows[n]).unwrap();
+            st.scroll_y = st.target_scroll_for(offset) as i32;
+            assert!(st.scroll_y > last);
+            let anchor = st.visible_block_offset().unwrap();
+            assert!(!md[anchor..offset].contains('\n'));
+            last = st.scroll_y;
+        }
+    }
+}
+
+#[test]
+fn table_cells_reserve_real_height_and_keep_short_numbers_whole() {
+    let md = "| 长列 | 金额 |\n|---|---:|\n| abcdefghijklmnopqrstuvwxyz0123456789 | 1234.50 |\n| $\\begin{pmatrix}a\\\\b\\\\c\\\\d\\end{pmatrix}$ | 42 |\n| 下一行 | 0 |";
+    let st = make_state(md, false, 240);
+    let doc = st.doc.as_ref().unwrap();
+    let mut numbers = Vec::new();
+    let mut matrix_bottom = 0;
+    for op in &doc.blocks[0].ops {
+        if let layout::Op::Clip { x, y, w, h, ops } = op {
+            for part in ops {
+                match part {
+                    layout::Op::Bitmap { y: by, h: bh, .. } => {
+                        matrix_bottom = by + bh;
+                        assert!(by >= y && matrix_bottom <= y + h);
+                    }
+                    layout::Op::Text { x: tx, text, style, .. } => {
+                        let dc = unsafe { windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(std::ptr::null_mut()) };
+                        let width = layout::measure_text(dc, style, text);
+                        unsafe { windows_sys::Win32::Graphics::Gdi::DeleteDC(dc); }
+                        assert!(tx >= x && tx + width <= x + w, "文本越过单元格 {text}");
+                        if text == "下" {
+                            assert!(matrix_bottom > 0 && matrix_bottom < *y);
+                        }
+                        if text.starts_with(|c: char| c.is_ascii_digit()) {
+                            numbers.push(text.as_str());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(numbers.contains(&"1234.50") && numbers.contains(&"42"));
+}
+
+#[test]
+fn image_widths_links_and_mixed_text_keep_their_positions() {
+    let root = std::env::temp_dir().join(format!("floral-preview-images-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("test.svg");
+    std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200"/></svg>"#).unwrap();
+    for widths in [[48, 80, 160], [160, 80, 48]] {
+        let mut st = PreviewState::new();
+        st.base_dir = root.clone();
+        st.viewport_w = 500;
+        st.allow_html = true;
+        st.text = widths.iter().map(|w| format!("上 <img src=\"test.svg\" width=\"{w}\"> 下\n\n")).collect();
+        st.text.push_str("[![图](test.svg)](https://example.org/image)");
+        st.reflow();
+        let doc = st.doc.as_ref().unwrap();
+        for (block, size) in doc.blocks.iter().zip(widths) {
+            let mut bounds = None;
+            for op in &block.ops {
+                match op {
+                    layout::Op::Bitmap { y, w, h, .. } => {
+                        assert_eq!((*w, *h), (size, size));
+                        assert!(*y >= block.y + 14);
+                        bounds = Some(y + h);
+                    }
+                    layout::Op::Text { y, text, .. } if text == "下" => assert!(*y >= bounds.unwrap()),
+                    _ => {}
+                }
+            }
+            assert!(bounds.is_some());
+        }
+        assert!(doc.links.iter().any(|l| l.url == "https://example.org/image" && l.h > 100));
+        st.dispose(std::ptr::null_mut());
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }

@@ -873,6 +873,15 @@ fn tile_down(hwnd: HWND, region: Region, x: i32, y: i32) {
                 return super::model::on_task_checkbox(hwnd, offset, checked as isize)
             }
             Some(Action::Link(url)) => return tile::open_link(&url),
+            Some(Action::Navigate(action)) => {
+                with_state(hwnd, |st| {
+                    if let Some(doc) = &mut st.tile_doc {
+                        doc.navigate(action);
+                    }
+                });
+                unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null_mut(), 0); }
+                return;
+            }
             Some(Action::Copy(index)) => {
                 let text = get_state(hwnd, |st| st.tile_doc.as_ref()?.code(index)).flatten();
                 if text.is_some_and(|text| tile::copy(hwnd, &text)) {

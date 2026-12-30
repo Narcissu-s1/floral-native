@@ -84,6 +84,8 @@ pub enum SettingControl {
     SurfaceFontMinus,
     /// 便签 / 磁贴字号加一
     SurfaceFontPlus,
+    ParagraphGapMinus,
+    ParagraphGapPlus,
     /// 磁贴纸色：跟随主题
     TileColorSystem,
     /// 磁贴纸色：自定义（点色块弹系统取色）
@@ -443,6 +445,8 @@ pub fn toggle(state: &mut MainState, control: SettingControl) {
         SettingControl::ResetFont(role) => role.set(&mut cfg, role.name(&FontFamilies::default()).to_owned()),
         SettingControl::FontMinus => cfg.font_size = cfg.font_size.saturating_sub(1).clamp(10, 32),
         SettingControl::FontPlus => cfg.font_size = (cfg.font_size + 1).clamp(10, 32),
+        SettingControl::ParagraphGapMinus => cfg.paragraph_gap = cfg.paragraph_gap.min(32).saturating_sub(1),
+        SettingControl::ParagraphGapPlus => cfg.paragraph_gap = cfg.paragraph_gap.saturating_add(1).min(32),
         SettingControl::SurfaceFontMinus => cfg.surface_font_size = cfg.surface_font_size.saturating_sub(1).clamp(10, 32),
         SettingControl::SurfaceFontPlus => cfg.surface_font_size = (cfg.surface_font_size + 1).clamp(10, 32),
         // 纸色：跟随主题直接改 mode；自定义只切模式，真正选色走 TileColorPick
@@ -715,6 +719,7 @@ enum Face {
     Group,
     Segment(bool),
     Button,
+    Step(bool),
     Switch(bool),
     Path,
     Value,
@@ -921,6 +926,12 @@ fn drawer_items(layout: &Layout, state: &MainState) -> (Vec<Item>, i32) {
             SurfaceFontPlus,
         ),
         (
+            "预览段间距",
+            format!("{} px", cfg.paragraph_gap.min(32)),
+            ParagraphGapMinus,
+            ParagraphGapPlus,
+        ),
+        (
             "背景透明度",
             format!("{:.0}%", cfg.background_dim * 100.),
             DimMinus,
@@ -928,9 +939,9 @@ fn drawer_items(layout: &Layout, state: &MainState) -> (Vec<Item>, i32) {
         ),
     ] {
         add(17., y, 180., 32., Face::Label, None, tr(name));
-        add(218., y, 32., 32., Face::Button, Some(minus), "−");
+        add(218., y, 32., 32., Face::Step(false), Some(minus), "");
         add(250., y, 62., 32., Face::Value, None, &value);
-        add(312., y, 32., 32., Face::Button, Some(plus), "+");
+        add(312., y, 32., 32., Face::Step(true), Some(plus), "");
         y += 42.;
     }
     for (name, value, record, clear) in [
@@ -1110,7 +1121,7 @@ pub fn paint_settings(hdc: HDC, state: &MainState, l: &Layout) {
                     1,
                 )
             }
-            Face::Button | Face::Swatch(_) => {
+            Face::Button | Face::Step(_) | Face::Swatch(_) => {
                 gfx::round_rect(
                     hdc,
                     r,
@@ -1118,6 +1129,12 @@ pub fn paint_settings(hdc: HDC, state: &MainState, l: &Layout) {
                     if hot { p.hover } else { bg },
                     Some((1, p.border)),
                 );
+                if let Face::Step(add) = item.face {
+                    let icon = if add { gfx::IconKind::Plus } else { gfx::IconKind::Minimize };
+                    let color = if hot { p.bamboo } else { p.ink_faint };
+                    gfx::icon(hdc, icon, (r.left + r.right) / 2, (r.top + r.bottom) / 2, px(16.), color);
+                    continue;
+                }
                 if matches!(item.control, Some(SettingControl::PickFont(_))) {
                     gfx::icon(hdc, gfx::IconKind::ChevronRight, r.right - px(14.), (r.top + r.bottom)/2, px(13.), p.ink_faint);
                     text_rc.left += px(6.);

@@ -37,3 +37,9 @@ pub(crate) const WM_APP_PREVIEW_SCROLL: u32 =
 
 /// 窗口类名（UTF-16，含结尾 0）。
 pub(crate) const PREVIEW_CLASS: &str = "FloralNativePreview";
+
+pub(super) fn web_link(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !url.chars().any(char::is_control)
+}

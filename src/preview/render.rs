@@ -7,8 +7,8 @@
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     AlphaBlend, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, FillRect, GetStockObject, LineTo, MoveToEx, Polygon, Polyline,
-    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, SetWindowOrgEx, TextOutW,
+    DeleteDC, DeleteObject, FillRect, GetStockObject, IntersectClipRect, OffsetWindowOrgEx, LineTo, MoveToEx, Polyline,
+    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, SetWindowOrgEx,
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC, HGDIOBJ, NULL_BRUSH, NULL_PEN, PS_SOLID, SRCCOPY,
     TRANSPARENT,
 };
@@ -121,6 +121,70 @@ pub(super) fn draw_doc(state: &PreviewState, doc: &Doc, hdc: HDC, view_top: i32,
 /// 绘制一条指令；Y 方向完全在视口之外的跳过。
 fn draw_op(state: &PreviewState, doc: &Doc, hdc: HDC, op: &Op, view_top: i32, view_bottom: i32) {
     match op {
+        Op::Clip { x, y, w, h, ops } => {
+            if *y + h >= view_top && *y <= view_bottom {
+                unsafe {
+                    let saved = SaveDC(hdc);
+                    if saved != 0 {
+                        IntersectClipRect(hdc, *x, *y, x + w, y + h);
+                        for op in ops {
+                            draw_op(state, doc, hdc, op, view_top, view_bottom);
+                        }
+                        RestoreDC(hdc, saved);
+                    }
+                }
+            }
+        }
+        Op::Strip { index, ops } => {
+            use crate::icons::{icon, IconKind};
+            let strip = &doc.strips[*index];
+            let (x, y, w, bar) = (strip.x, strip.y, strip.w, strip.bar);
+            let top = y + bar;
+            if top + strip.h < view_top || y > view_bottom {
+                return;
+            }
+            let theme = state.theme();
+            let cy = y + bar / 2;
+            let size = (bar * 2 / 3).max(1);
+            let start = if strip.fit.is_some() {
+                let kind = if strip.scaled { IconKind::ZoomIn } else { IconKind::ZoomOut };
+                icon(hdc, kind, x + bar / 2, cy, size, theme.bamboo);
+                x + bar
+            } else { x };
+            let end = x + w;
+            if !strip.scaled {
+                icon(hdc, IconKind::ChevronLeft, start + bar / 2, cy, size,
+                    if strip.offset > 0 { theme.bamboo } else { theme.ink_faint });
+                icon(hdc, IconKind::ChevronRight, end - bar / 2, cy, size,
+                    if strip.offset + w < strip.full { theme.bamboo } else { theme.ink_faint });
+            }
+            let track = (end - start - 2 * bar).max(0);
+            if !strip.scaled && track > 0 {
+                let thumb = ((track as i64 * w as i64 / strip.full as i64) as i32).max(2);
+                let shift = (strip.offset as i64 * (track - thumb) as i64 / (strip.full - w) as i64) as i32;
+                unsafe {
+                    fill_rect(hdc, start + bar, cy, track, 1, theme.paper_deep);
+                    fill_rect(hdc, start + bar + shift, cy, thumb, 2, theme.bamboo_light);
+                }
+            }
+            if let Some(bmp) = strip.fit.filter(|_| strip.scaled) {
+                let h = ((strip.h as f32 * w as f32 / strip.full as f32).round() as i32).max(1);
+                let op = Op::Bitmap { x, y: top + (strip.h - h) / 2, w, h, bmp };
+                draw_op(state, doc, hdc, &op, view_top, view_bottom);
+                return;
+            }
+            unsafe {
+                let saved = SaveDC(hdc);
+                if saved != 0 {
+                    IntersectClipRect(hdc, x, top, end, top + strip.h);
+                    OffsetWindowOrgEx(hdc, strip.offset, 0, std::ptr::null_mut());
+                    for op in ops {
+                        draw_op(state, doc, hdc, op, view_top, view_bottom);
+                    }
+                    RestoreDC(hdc, saved);
+                }
+            }
+        }
         Op::Rect { x, y, w, h, color } => {
             if *y + *h < view_top || *y > view_bottom {
                 return;
@@ -186,17 +250,9 @@ fn draw_op(state: &PreviewState, doc: &Doc, hdc: HDC, op: &Op, view_top: i32, vi
                 draw_polyline(hdc, pts, *color, *width);
             }
         }
-        Op::Polygon { pts, color } => {
-            if pts.len() < 3 {
-                return;
-            }
-            let min_y = pts.iter().map(|p| p.1).min().unwrap_or(0);
-            let max_y = pts.iter().map(|p| p.1).max().unwrap_or(0);
-            if max_y < view_top || min_y > view_bottom {
-                return;
-            }
-            unsafe {
-                draw_polygon(hdc, pts, *color);
+        Op::Icon { x, y, size, kind, color } => {
+            if *y + *size >= view_top && *y <= view_bottom {
+                crate::icons::icon(hdc, *kind, x + size / 2, y + size / 2, *size, *color);
             }
         }
         Op::Bitmap { x, y, w, h, bmp } => {
@@ -290,18 +346,6 @@ unsafe fn draw_polyline(hdc: HDC, pts: &[(i32, i32)], color: u32, width: i32) {
     DeleteObject(pen as HGDIOBJ);
 }
 
-/// 绘制填充多边形（提醒块图标）。
-unsafe fn draw_polygon(hdc: HDC, pts: &[(i32, i32)], color: u32) {
-    let brush = CreateSolidBrush(colorref(color));
-    let old = SelectObject(hdc, brush as HGDIOBJ);
-    let old_pen = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let points: Vec<POINT> = pts.iter().map(|&(x, y)| POINT { x, y }).collect();
-    Polygon(hdc, points.as_ptr(), points.len() as i32);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old);
-    DeleteObject(brush as HGDIOBJ);
-}
-
 /// 绘制单行文字（透明背景，由调用方先画好底色）。
 unsafe fn draw_text(hdc: HDC, x: i32, y: i32, text: &str, style: &RunStyle) {
     if text.is_empty() {
@@ -315,7 +359,7 @@ unsafe fn draw_text(hdc: HDC, x: i32, y: i32, text: &str, style: &RunStyle) {
     let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
     let old_color = SetTextColor(hdc, colorref(style.color));
     let wide: Vec<u16> = text.encode_utf16().collect();
-    TextOutW(hdc, x, y, wide.as_ptr(), wide.len() as i32);
+    crate::text::draw(hdc, &wide, x, y, None);
     SetTextColor(hdc, old_color);
     SetBkMode(hdc, old_bk);
     SelectObject(hdc, old_font);

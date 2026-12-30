@@ -17,6 +17,7 @@ pub struct TileDocument {
 pub enum Action {
     Task(usize, bool),
     Link(String),
+    Navigate(super::doc::Navigation),
     Copy(usize),
 }
 
@@ -93,7 +94,12 @@ impl TileDocument {
         match self.state.hit_test(x, y)? {
             Hit::Task { offset, checked } => Some(Action::Task(offset, !checked)),
             Hit::Link(url) => Some(Action::Link(url)),
+            Hit::Navigate(action) => Some(Action::Navigate(action)),
         }
+    }
+
+    pub fn navigate(&mut self, action: super::doc::Navigation) {
+        self.state.navigate(action);
     }
 
     pub fn copied(&mut self, index: usize) {

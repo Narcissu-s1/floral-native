@@ -191,6 +191,8 @@ pub struct RunStyle {
 /// 一条绘制指令（坐标为文档物理像素）。
 #[derive(Clone, Debug)]
 pub enum Op {
+    Clip { x: i32, y: i32, w: i32, h: i32, ops: Vec<Op> },
+    Strip { index: usize, ops: Vec<Op> },
     /// 实心矩形。
     Rect {
         x: i32,
@@ -231,8 +233,13 @@ pub enum Op {
         color: u32,
         width: i32,
     },
-    /// 填充多边形（警告三角等图标）。
-    Polygon { pts: Vec<(i32, i32)>, color: u32 },
+    Icon {
+        x: i32,
+        y: i32,
+        size: i32,
+        kind: crate::icons::IconKind,
+        color: u32,
+    },
     /// 位图绘制（图片/公式），`bmp` 为 `Doc::bitmaps` 下标。
     Bitmap {
         x: i32,
@@ -277,6 +284,19 @@ pub struct TaskHit {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+/// 超宽表格和公式在自己的区域内横向翻页，不改变正文滚动位置。
+pub struct Strip {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub bar: i32,
+    pub full: i32,
+    pub offset: i32,
+    pub fit: Option<usize>,
+    pub scaled: bool,
 }
 
 /// 链接命中区（文档坐标）。
@@ -396,6 +416,9 @@ impl GdiBitmap {
 pub struct Doc {
     /// 块列表（按 y 递增）
     pub blocks: Vec<LaidBlock>,
+    pub positions: Vec<(usize, i32)>,
+    pub targets: HashMap<String, usize>,
+    pub strips: Vec<Strip>,
     /// 文档总高度（物理像素）
     pub height: i32,
     /// 排版宽度（物理像素）
@@ -507,14 +530,13 @@ pub fn measure_text(dc: HDC, style: &RunStyle, text: &str) -> i32 {
         return 0;
     }
     let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
     unsafe {
         let old = SelectObject(dc, font as HGDIOBJ);
-        GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size);
+        let width = crate::text::measure(dc, &wide);
         SelectObject(dc, old);
         DeleteObject(font as HGDIOBJ);
+        width
     }
-    size.cx
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +555,7 @@ pub struct LayoutParams<'a> {
     pub theme: &'a Theme,
     /// 正文字号（逻辑像素）
     pub font_size: u32,
+    pub paragraph_gap: u32,
     /// DPI 缩放比例（1.0 = 96 DPI）
     pub scale: f32,
     /// 可用宽度（物理像素，通常为客户区宽度）
@@ -551,10 +574,12 @@ pub fn layout_document(p: &LayoutParams) -> Doc {
     let mem_dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
     let mut lay = Layouter {
         tile: p.tile,
+        in_cell: false,
         source: p.source,
         theme: p.theme,
         scale,
         font_size: p.font_size.max(8) as f32,
+        paragraph_gap: p.paragraph_gap as f32 * if p.tile { 0.5 } else { 1.0 },
         content_w: p.width.max(60),
         base_dir: p.base_dir.to_path_buf(),
         dc: mem_dc,
@@ -567,9 +592,11 @@ pub fn layout_document(p: &LayoutParams) -> Doc {
         copies: Vec::new(),
         codes: Vec::new(),
         ops: Vec::new(),
-        footnote_labels: Vec::new(),
+        targets: HashMap::new(),
+        strips: Vec::new(),
+        positions: Vec::new(),
     };
-    collect_footnote_labels(p.blocks, &mut lay.footnote_labels);
+    collect_targets(p.blocks, &mut lay.targets);
 
     // 页面留白对齐原版滚动容器 `px-6 pt-1 pb-6`：左右 24px、上 4px、下 24px。
     // 首块标题自带 mt-6（24px），因此 h1 距顶约 28px。
@@ -620,6 +647,7 @@ pub fn layout_document(p: &LayoutParams) -> Doc {
             y = start_y + h;
         }
     }
+    lay.positions.dedup_by_key(|p| p.0);
     let total_h = (y + if p.tile { 0 } else { lay.px(24.0) }).max(1);
 
     // 回收排版期字体缓存
@@ -634,6 +662,9 @@ pub fn layout_document(p: &LayoutParams) -> Doc {
     }
     Doc {
         blocks: laid,
+        positions: lay.positions,
+        targets: lay.targets,
+        strips: lay.strips,
         height: total_h,
         width: lay.content_w,
         tasks: std::mem::take(&mut lay.tasks),
@@ -644,18 +675,39 @@ pub fn layout_document(p: &LayoutParams) -> Doc {
     }
 }
 
-/// 递归收集脚注标签。
-fn collect_footnote_labels(blocks: &[Block], out: &mut Vec<String>) {
-    for b in blocks {
-        match &b.kind {
-            BlockKind::Footnote { label, blocks } => {
-                out.push(label.clone());
-                collect_footnote_labels(blocks, out);
+fn collect_targets(blocks: &[Block], targets: &mut HashMap<String, usize>) {
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Heading { id, inlines, .. } => {
+                let name = id.clone().unwrap_or_else(|| {
+                    let mut title = String::new();
+                    for node in inlines {
+                        if let Inline::Text { text, .. } = node {
+                            title.push_str(text);
+                        }
+                    }
+                    title.split_whitespace().collect::<Vec<_>>().join("-")
+                        .chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect()
+                });
+                if !name.is_empty() {
+                    let base = format!("#{}", name.to_lowercase());
+                    let mut key = base.clone();
+                    let mut n = 1;
+                    while targets.contains_key(&key) {
+                        key = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    targets.insert(key, block.start);
+                }
             }
-            BlockKind::Quote { blocks, .. } => collect_footnote_labels(blocks, out),
+            BlockKind::Footnote { label, blocks } => {
+                targets.insert(format!("#fn-{}", label.to_lowercase()), block.start);
+                collect_targets(blocks, targets);
+            }
+            BlockKind::Quote { blocks, .. } => collect_targets(blocks, targets),
             BlockKind::List { items, .. } => {
                 for it in items {
-                    collect_footnote_labels(&it.blocks, out);
+                    collect_targets(&it.blocks, targets);
                 }
             }
             _ => {}
@@ -663,12 +715,8 @@ fn collect_footnote_labels(blocks: &[Block], out: &mut Vec<String>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 排版器
-// ---------------------------------------------------------------------------
-
-/// 排版状态。
 struct Layouter<'a> {
+    in_cell: bool,
     tile: bool,
     source: &'a str,
     theme: &'a Theme,
@@ -676,6 +724,7 @@ struct Layouter<'a> {
     scale: f32,
     /// 正文字号（逻辑像素）
     font_size: f32,
+    paragraph_gap: f32,
     /// 内容总宽度（物理像素）
     content_w: i32,
     /// 图片基目录
@@ -686,7 +735,7 @@ struct Layouter<'a> {
     font_cache: HashMap<RunStyle, HFONT>,
     /// 位图集合（输出所有权移交给 Doc）
     bitmaps: Vec<GdiBitmap>,
-    /// 图片缓存：解析后的路径 -> 位图下标
+    /// 图片缓存按路径和目标像素宽度区分。
     image_cache: HashMap<String, Option<usize>>,
     /// 公式缓存：tex+样式 -> 位图下标
     math_cache: HashMap<String, Option<usize>>,
@@ -700,8 +749,10 @@ struct Layouter<'a> {
     codes: Vec<String>,
     /// 当前正在输出的指令集合
     ops: Vec<Op>,
-    /// 脚注标签集合
-    footnote_labels: Vec<String>,
+    /// 标题和脚注对应的原文字节位置
+    targets: HashMap<String, usize>,
+    strips: Vec<Strip>,
+    positions: Vec<(usize, i32)>,
 }
 
 impl<'a> Layouter<'a> {
@@ -757,13 +808,12 @@ impl<'a> Layouter<'a> {
             return 0;
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
         unsafe {
             let old = SelectObject(self.dc, font as HGDIOBJ);
-            GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut size);
+            let width = crate::text::measure(self.dc, &wide);
             SelectObject(self.dc, old);
+            width
         }
-        size.cx
     }
 
     /// 块末尾的垂直间距（对齐原版 Tailwind 的 mb-*）。
@@ -811,6 +861,9 @@ impl<'a> Layouter<'a> {
 
     /// 相邻两块之间的间距：上下外边距折叠，取两者较大值。
     fn gap_between(&self, prev: &Block, next: &Block) -> i32 {
+        if matches!((&prev.kind, &next.kind), (BlockKind::Para(_), BlockKind::Para(_))) {
+            return self.px(self.paragraph_gap);
+        }
         self.block_gap_after(prev).max(self.block_gap_before(next))
     }
 
@@ -820,7 +873,7 @@ impl<'a> Layouter<'a> {
         // 行内代码：等宽、小一号、强调色，保留强调/链接色
         if s.code {
             r.family = Family::Mono;
-            r.px = ((self.body_style().px as f32) * 0.85).round().max(1.0) as i32;
+            r.px = ((base.px as f32) * 0.85).round().max(1.0) as i32;
             r.color = self.theme.bamboo;
         }
         if s.bold {
@@ -869,13 +922,14 @@ impl<'a> Layouter<'a> {
         depth: usize,
         base: &RunStyle,
     ) -> i32 {
+        self.positions.push((block.start, y));
         match &block.kind {
             BlockKind::Para(inlines) => {
                 // 正文行高 1.9（14px 字号 → 约 26.6px，取整 27px，贴近原版约 28px 的行距）
                 let h = self.layout_inlines(inlines, x, y, avail, base, 1.9, Align::None);
                 return h;
             }
-            BlockKind::Heading { level, inlines } => {
+            BlockKind::Heading { level, inlines, .. } => {
                 let em = match level {
                     1 => 1.57,
                     2 => 1.21,
@@ -897,8 +951,8 @@ impl<'a> Layouter<'a> {
                 let h = self.layout_inlines(inlines, x, y, avail, &style, 1.45, Align::None);
                 return h;
             }
-            BlockKind::Code { lang, text } => {
-                return self.layout_code_block(lang, text, x, y, avail);
+            BlockKind::Code { lang, text, line_offsets } => {
+                return self.layout_code_block(lang, text, line_offsets, x, y, avail);
             }
             BlockKind::Quote { alert, blocks } => {
                 return match alert {
@@ -913,8 +967,8 @@ impl<'a> Layouter<'a> {
             } => {
                 return self.layout_list(*ordered, *start, items, x, y, avail, depth, base);
             }
-            BlockKind::Table { aligns, head, rows } => {
-                return self.layout_table(aligns, head, rows, x, y, avail, base);
+            BlockKind::Table { aligns, head, rows, row_offsets } => {
+                return self.layout_table(aligns, head, rows, row_offsets, x, y, avail, base);
             }
             BlockKind::Rule => {
                 // 原版 hr：my-6 + 1px 渐变线（中间 paper-deep，向两侧渐隐到纸面）
@@ -947,24 +1001,11 @@ impl<'a> Layouter<'a> {
                 match bmp {
                     Some((idx, w, h)) => {
                         // 水平居中；超过可用宽度时按比例缩小
-                        let (dw, dh) = if w > avail {
-                            (
-                                avail,
-                                (h as f32 * avail as f32 / w as f32).round().max(1.0) as i32,
-                            )
-                        } else {
-                            (w, h)
-                        };
-                        let bx = x + (avail - dw) / 2;
-                        self.ops.push(Op::Bitmap {
-                            x: bx,
-                            y,
-                            w: dw,
-                            h: dh,
-                            bmp: idx,
-                        });
-                        // 版面高度只算位图本身；上下 1em 间距由块间 gap 提供
-                        return dh;
+                        if w > avail {
+                            return self.wide_math(idx, x, y, avail);
+                        }
+                        self.ops.push(Op::Bitmap { x: x + (avail - w) / 2, y, w, h, bmp: idx });
+                        return h;
                     }
                     None => {
                         return self.math_error_block(tex, x, y, avail);
@@ -1025,7 +1066,7 @@ impl<'a> Layouter<'a> {
     }
 
     /// 排版代码块：圆角底色、语言标签、复制按钮、自动折行。
-    fn layout_code_block(&mut self, lang: &str, text: &str, x: i32, y: i32, avail: i32) -> i32 {
+    fn layout_code_block(&mut self, lang: &str, text: &str, line_offsets: &[usize], x: i32, y: i32, avail: i32) -> i32 {
         let index = self.codes.len();
         self.codes.push(text.to_string());
 
@@ -1042,44 +1083,29 @@ impl<'a> Layouter<'a> {
         };
         let line_h = ((code_px as f32) * 1.8).round() as i32;
         let pad_x = self.px(16.0);
-        let pad_top = if lang.is_empty() {
-            self.px(12.0)
-        } else {
-            self.px(30.0)
-        };
+        let pad_top = self.px(30.0);
         let pad_bottom = self.px(12.0);
         let radius = self.px(4.0);
 
         // 折行：每行按可用宽度（物理像素）切分为若干段
         let inner_w = (avail - pad_x * 2).max(40);
-        let char_w = self.measure(&style, "M").max(1);
-        let max_cols = (inner_w / char_w).max(8) as usize;
-        let mut lines: Vec<String> = Vec::new();
-        for raw_line in text.split('\n') {
-            let raw_line = raw_line.trim_end_matches('\r');
+        // 用户选择的代码字体可能是比例字体，回退符号也可能超出一个等宽字符。
+        let mut widths = HashMap::new();
+        let mut lines = Vec::new();
+        for (i, raw_line) in text.split('\n').enumerate() {
+            if let Some(&offset) = line_offsets.get(i) {
+                self.positions.push((offset, y + pad_top + lines.len() as i32 * line_h));
+            }
             let mut line = String::new();
-            let mut cols = 0usize;
-            for ch in raw_line.chars() {
-                if ch == '\t' {
-                    // Tab 按 4 空格展开
-                    for _ in 0..4 {
-                        if cols >= max_cols {
-                            lines.push(std::mem::take(&mut line));
-                            cols = 0;
-                        }
-                        line.push(' ');
-                        cols += 1;
-                    }
-                    continue;
-                }
-                // 中日韩全角字符按 2 列估算
-                let w = if is_wide(ch) { 2 } else { 1 };
-                if cols + w > max_cols && cols > 0 {
+            let mut line_width = 0;
+            for ch in raw_line.trim_end_matches('\r').replace('\t', "    ").chars() {
+                let width = *widths.entry(ch).or_insert_with(|| self.measure(&style, ch.encode_utf8(&mut [0; 4])));
+                if line_width + width > inner_w && !line.is_empty() {
                     lines.push(std::mem::take(&mut line));
-                    cols = 0;
+                    line_width = 0;
                 }
                 line.push(ch);
-                cols += w;
+                line_width += width;
             }
             lines.push(line);
         }
@@ -1104,7 +1130,7 @@ impl<'a> Layouter<'a> {
         });
         // 语言标签（小号等宽、弱化色、大写）
         if !lang.is_empty() {
-            let label = lang.to_uppercase();
+            let mut label = lang.to_uppercase();
             let label_style = RunStyle {
                 family: Family::Ui,
                 px: self.px(10.0).max(8),
@@ -1114,6 +1140,11 @@ impl<'a> Layouter<'a> {
                 strike: false,
                 color: mix(self.theme.paper_warm, self.theme.ink_faint, 0.75),
             };
+            let max_label = (avail - self.px(72.0)).max(0);
+            label = label.chars().take(max_label as usize).collect();
+            while !label.is_empty() && self.measure(&label_style, &label) > max_label {
+                label.pop();
+            }
             self.ops.push(Op::Text {
                 x: x + self.px(12.0),
                 y: y + self.px(8.0),
@@ -1248,7 +1279,20 @@ impl<'a> Layouter<'a> {
         // 图标 + 标题
         let icon_x = content_x;
         let icon_y = y + pad_y;
-        self.draw_alert_icon(kind, icon_x, icon_y, icon, main, bg);
+        use crate::icons::IconKind;
+        self.ops.push(Op::Icon {
+            x: icon_x,
+            y: icon_y,
+            size: icon,
+            kind: match kind {
+                AlertKind::Note => IconKind::Info,
+                AlertKind::Tip => IconKind::Tip,
+                AlertKind::Important => IconKind::Important,
+                AlertKind::Warning => IconKind::Warning,
+                AlertKind::Caution => IconKind::Caution,
+            },
+            color: main,
+        });
         let title_style = RunStyle {
             family: Family::Body,
             px: title_px,
@@ -1270,105 +1314,6 @@ impl<'a> Layouter<'a> {
         total_h
     }
 
-    /// 绘制提醒块图标（16 逻辑像素见方）。
-    fn draw_alert_icon(&mut self, kind: AlertKind, x: i32, y: i32, size: i32, main: u32, bg: u32) {
-        let glyph_px = ((size as f32) * 0.72).round() as i32;
-        let glyph_style = |color: u32| RunStyle {
-            family: Family::Body,
-            px: glyph_px,
-            bold: true,
-            italic: false,
-            underline: false,
-            strike: false,
-            color,
-        };
-        let cx = x + size / 2;
-        let cy = y + size / 2;
-        match kind {
-            AlertKind::Note => {
-                // 实心圆 + 白色 i
-                self.ops.push(Op::RoundRect {
-                    x,
-                    y,
-                    w: size,
-                    h: size,
-                    radius: size / 2,
-                    color: main,
-                    stroke: 0,
-                });
-                self.push_centered_glyph("i", cx, cy, glyph_style(0xffffff));
-            }
-            AlertKind::Tip => {
-                // 实心圆 + 白色 ?
-                self.ops.push(Op::RoundRect {
-                    x,
-                    y,
-                    w: size,
-                    h: size,
-                    radius: size / 2,
-                    color: main,
-                    stroke: 0,
-                });
-                self.push_centered_glyph("?", cx, cy, glyph_style(0xffffff));
-            }
-            AlertKind::Important => {
-                // 圆角方框 + 白色 !
-                self.ops.push(Op::RoundRect {
-                    x,
-                    y,
-                    w: size,
-                    h: size,
-                    radius: self.px(3.0),
-                    color: main,
-                    stroke: 0,
-                });
-                self.push_centered_glyph("!", cx, cy, glyph_style(0xffffff));
-            }
-            AlertKind::Warning => {
-                // 三角 + 背景色 !
-                let pts = vec![(cx, y), (x + size, y + size), (x, y + size)];
-                self.ops.push(Op::Polygon { pts, color: main });
-                self.push_centered_glyph(
-                    "!",
-                    cx,
-                    cy + (size as f32 * 0.10) as i32,
-                    glyph_style(bg),
-                );
-            }
-            AlertKind::Caution => {
-                // 八边形 + 白色 !
-                let c = size / 2;
-                let cut = (size as f32 * 0.3).round() as i32;
-                let _ = c;
-                let pts = vec![
-                    (x + cut, y),
-                    (x + size - cut, y),
-                    (x + size, y + cut),
-                    (x + size, y + size - cut),
-                    (x + size - cut, y + size),
-                    (x + cut, y + size),
-                    (x, y + size - cut),
-                    (x, y + cut),
-                ];
-                self.ops.push(Op::Polygon { pts, color: main });
-                self.push_centered_glyph("!", cx, cy, glyph_style(0xffffff));
-            }
-        }
-    }
-
-    /// 在 (cx, cy) 处居中绘制单个粗体字符（用于图标）。
-    fn push_centered_glyph(&mut self, text: &str, cx: i32, cy: i32, style: RunStyle) {
-        let w = self.measure(&style, text);
-        // 文字高度近似用 px 估算：GDI 字体 height = px 时大写字母约占 0.72*px
-        let h = (style.px as f32 * 0.72) as i32;
-        self.ops.push(Op::Text {
-            x: cx - w / 2,
-            y: cy - h / 2,
-            text: text.to_string(),
-            style,
-        });
-    }
-
     /// 列表排版（无序/有序、任务列表、嵌套）。
     #[allow(clippy::too_many_arguments)]
     fn layout_list(
@@ -1382,57 +1327,52 @@ impl<'a> Layouter<'a> {
         depth: usize,
         base: &RunStyle,
     ) -> i32 {
-        let indent = self.px(16.0);
+        let marker_style = RunStyle {
+            px: ((base.px as f32) * 0.85).round() as i32,
+            color: self.theme.bamboo,
+            ..self.body_style()
+        };
+        let gap = self.px(4.0);
+        let task_width = self.px(13.0) + gap;
+        let mut indent = task_width;
+        if ordered {
+            for i in 0..items.len() {
+                let width = self.measure(&marker_style, &format!("{}.", start + i as u64));
+                indent = indent.max(width + gap);
+            }
+        }
+        let line_h = (base.px as f32 * 1.9).round() as i32;
         let mut cur = y;
         for (i, item) in items.iter().enumerate() {
-            let marker = if ordered {
-                format!("{}.", start + i as u64)
-            } else {
-                "•".to_string()
-            };
-            // 有序编号样式：等宽、0.85em、bamboo/50；无序圆点：bamboo/40
-            let marker_style = if ordered {
-                RunStyle {
-                    family: Family::Body,
-                    px: ((self.body_style().px as f32) * 0.85).round().max(1.0) as i32,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                    color: mix(self.theme.bg, self.theme.bamboo, 0.6),
-                }
-            } else {
-                RunStyle {
-                    family: Family::Body,
-                    px: ((self.body_style().px as f32) * 0.9).round().max(1.0) as i32,
-                    bold: true,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                    color: mix(self.theme.bg, self.theme.bamboo, 0.45),
-                }
-            };
-            // 列表项第一行的基准行高
-            // 任务框本身就是无序列表的项目符号，主预览和磁贴都无需再画圆点。
-            let task = !ordered && matches!(
+            self.positions.push((item.start, cur));
+            let task = matches!(
                 item.blocks.first().map(|b| &b.kind),
                 Some(BlockKind::Para(inlines)) if matches!(inlines.first(), Some(Inline::Task { .. }))
             );
-            let offset = if task { 0 } else { indent };
-            if !task {
-                let first_px = base.px;
-                let line_h = ((first_px as f32) * 1.9).round() as i32;
-                let mw = self.measure(&marker_style, &marker);
-                // 标记右对齐到内容区左侧（有序编号较宽时向左扩展，不超出可用区）
-                let marker_x = x + (indent - mw - self.px(4.0)).max(0);
-                // 垂直对齐：让标记与第一行文字基线视觉对齐
-                let marker_y = cur + ((line_h - marker_style.px) as f32 * 0.42).round() as i32;
-                // 先排版内容，再画标记（标记仅在首行显示）
+            let mut offset = indent;
+            if ordered {
+                let marker = format!("{}.", start + i as u64);
+                let width = self.measure(&marker_style, &marker);
                 self.ops.push(Op::Text {
-                    x: marker_x,
-                    y: marker_y,
+                    x: x + indent - gap - width,
+                    y: cur + ((line_h - marker_style.px) as f32 * 0.42).round() as i32,
                     text: marker,
                     style: marker_style,
+                });
+                if task {
+                    offset += task_width;
+                }
+            } else if !task {
+                // 部分中文字体的 U+2022 字形为空，列表圆点直接绘制。
+                let diameter = ((base.px as f32 * 0.32).round() as i32).max(self.px(5.0));
+                self.ops.push(Op::RoundRect {
+                    x: x + (indent - gap - diameter) / 2,
+                    y: cur + (line_h - diameter) / 2 + self.px(1.0),
+                    w: diameter,
+                    h: diameter,
+                    radius: diameter / 2,
+                    color: self.theme.bamboo,
+                    stroke: 0,
                 });
             }
             let content_x = x + offset;
@@ -1458,6 +1398,7 @@ impl<'a> Layouter<'a> {
         aligns: &[Align],
         head: &[Vec<Inline>],
         rows: &[Vec<Vec<Inline>>],
+        row_offsets: &[usize],
         x: i32,
         y: i32,
         avail: i32,
@@ -1467,7 +1408,7 @@ impl<'a> Layouter<'a> {
             .len()
             .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
             .max(1);
-        let pad_x = self.px(12.0);
+        let pad_x = (avail / cols as i32 / 9).clamp(self.px(4.0), self.px(12.0));
         let pad_y = self.px(6.0);
         let border = self.px(1.0).max(1);
 
@@ -1503,243 +1444,90 @@ impl<'a> Layouter<'a> {
                 measure_cell(self, cell, &body_style, &mut natural, ci);
             }
         }
-        // 最小列宽（至少能放 2 个汉字），最大列宽不超过 avail 的 60%
+        // 窄表保留两字宽度，余量按各列实际需求分配。
         let char_w = self.measure(&body_style, "中").max(1);
-        let min_col = (char_w * 2 + pad_x * 2).max(self.px(32.0));
-        let max_col = (avail as f32 * 0.6) as i32;
-        let mut widths: Vec<i32> = natural
-            .iter()
-            .map(|&w| (w + pad_x * 2).clamp(min_col, max_col.max(min_col)))
+        let min_col = (char_w * 2 + pad_x * 2).max(self.px(36.0));
+        let mut widths: Vec<i32> = natural.iter()
+            .map(|&w| (w + pad_x * 2).clamp(min_col, avail.max(min_col)))
             .collect();
-        let total: i32 = widths.iter().sum();
-        // 2. 总宽超过可用宽度时按比例压缩（不低于最小列宽）
-        if total > avail {
-            // 先尝试压到 min_col
-            let min_total = min_col * cols as i32;
-            if min_total >= avail {
-                // 极端窄容器：平均分配
-                let each = (avail / cols as i32).max(1);
-                widths = vec![each; cols];
-            } else {
-                let extra = avail - min_total;
-                let natural_extra: i32 = widths.iter().map(|w| (w - min_col).max(0)).sum();
-                for w in widths.iter_mut() {
-                    let e = (*w - min_col).max(0);
-                    let scaled = if natural_extra > 0 {
-                        (e as f32 * extra as f32 / natural_extra as f32).round() as i32
-                    } else {
-                        0
-                    };
-                    *w = min_col + scaled.min(e);
-                }
-                // 舍入误差修正：把差额加到最宽的列上
-                let diff: i32 = avail - widths.iter().sum::<i32>();
-                if diff != 0 {
-                    if let Some((_, w)) = widths.iter_mut().enumerate().max_by_key(|(_, w)| **w) {
-                        *w = (*w + diff).max(min_col);
-                    }
-                }
+        // 优先让短列按原宽显示，只压缩仍超过均分宽度的列。
+        if min_col * cols as i32 <= avail {
+            let mut order: Vec<_> = (0..cols).collect();
+            order.sort_unstable_by_key(|&i| widths[i]);
+            let mut remaining = avail;
+            for (n, i) in order.into_iter().enumerate() {
+                widths[i] = widths[i].min(remaining / (cols - n) as i32);
+                remaining -= widths[i];
             }
         }
-        let table_w: i32 = widths.iter().sum::<i32>().min(avail);
-
-        // 3. 排版各行：每行先排各单元格文字（以对应列宽折行），行高取最大
-        let mut cur = y;
-        // 表头
-        let row_bg_head = mix(self.theme.bg, self.theme.paper_warm, 0.5);
-        let (head_ops, head_h) = self.layout_table_row(
-            head,
-            aligns,
-            &widths,
-            &head_style,
-            x,
-            cur,
-            pad_x,
-            pad_y,
-            Some(row_bg_head),
-        );
-        self.ops.push(Op::Rect {
-            x,
-            y: cur,
-            w: table_w,
-            h: head_h,
-            color: row_bg_head,
-        });
-        self.ops.extend(head_ops);
-        cur += head_h;
-        // 数据行
-        for row in rows {
-            let (row_ops, row_h) = self.layout_table_row(
-                row,
-                aligns,
-                &widths,
-                &body_style,
-                x,
-                cur,
-                pad_x,
-                pad_y,
-                None,
-            );
-            self.ops.extend(row_ops);
-            cur += row_h;
-        }
-        let table_h = cur - y;
-
-        // 4. 网格线：外框 paper-deep/50，内线 paper-deep/35（与背景混合）
+        let table_w = widths.iter().sum::<i32>();
+        let bar = if table_w > avail { self.px(22.0) } else { 0 };
+        let top = y + bar;
+        let mut cur = top;
         let outer = mix(self.theme.bg, self.theme.paper_deep, 0.5);
         let inner = mix(self.theme.bg, self.theme.paper_deep, 0.35);
-        // 横向线：表头上下 + 每行之间 + 底边
-        self.ops.push(Op::Rect {
-            x,
-            y,
-            w: table_w,
-            h: border,
-            color: outer,
-        });
-        self.ops.push(Op::Rect {
-            x,
-            y: y + head_h - border,
-            w: table_w,
-            h: border,
-            color: inner,
-        });
-        let mut ly = y + head_h;
-        for row in rows {
-            let (_, rh) = self.measure_table_row_height(row, &widths, &body_style, pad_x, pad_y);
-            ly += rh;
-            self.ops.push(Op::Rect {
-                x,
-                y: ly - border,
-                w: table_w,
-                h: border,
-                color: inner,
-            });
-        }
-        // 竖向线
-        let mut lx = x;
-        self.ops.push(Op::Rect {
-            x: lx,
-            y,
-            w: border,
-            h: table_h,
-            color: outer,
-        });
-        for w in widths.iter().take(cols.saturating_sub(1)) {
-            lx += *w;
-            self.ops.push(Op::Rect {
-                x: lx - border,
-                y,
-                w: border,
-                h: table_h,
-                color: inner,
-            });
-        }
-        self.ops.push(Op::Rect {
-            x: x + table_w - border,
-            y,
-            w: border,
-            h: table_h,
-            color: outer,
-        });
-        table_h
-    }
-
-    /// 测量表格一行的高度（在各列宽度约束下折行）。
-    fn measure_table_row_height(
-        &mut self,
-        row: &[Vec<Inline>],
-        widths: &[i32],
-        style: &RunStyle,
-        pad_x: i32,
-        pad_y: i32,
-    ) -> (Vec<i32>, i32) {
-        let line_h = ((style.px as f32) * 1.9).round() as i32;
-        let mut heights = Vec::with_capacity(widths.len());
-        for (ci, w) in widths.iter().enumerate() {
-            let cell = row.get(ci).map(|c| c.as_slice()).unwrap_or(&[]);
-            let lines = self.count_wrapped_lines(cell, style, (*w - pad_x * 2).max(8));
-            heights.push(lines.max(1) * line_h + pad_y * 2);
-        }
-        let row_h = heights.iter().copied().max().unwrap_or(0);
-        (heights, row_h)
-    }
-
-    /// 排版表格的一行，返回（该行指令，行高）。
-    #[allow(clippy::too_many_arguments)]
-    fn layout_table_row(
-        &mut self,
-        row: &[Vec<Inline>],
-        aligns: &[Align],
-        widths: &[i32],
-        style: &RunStyle,
-        x: i32,
-        y: i32,
-        pad_x: i32,
-        pad_y: i32,
-        _bg: Option<u32>,
-    ) -> (Vec<Op>, i32) {
-        let (_, row_h) = self.measure_table_row_height(row, widths, style, pad_x, pad_y);
-        let mut ops = Vec::new();
-        let mut cx = x;
-        for (ci, w) in widths.iter().enumerate() {
-            let cell = row.get(ci).map(|c| c.as_slice()).unwrap_or(&[]);
-            let align = aligns.get(ci).copied().unwrap_or(Align::None);
-            let cell_x = cx + pad_x;
-            let cell_w = (*w - pad_x * 2).max(8);
-            let cell_y = y + pad_y;
-            // 用临时 ops 收集单元格指令，再合并
-            let saved_ops = std::mem::take(&mut self.ops);
-            let h = self.layout_inlines(cell, cell_x, cell_y, cell_w, style, 1.9, align);
-            let cell_ops = std::mem::replace(&mut self.ops, saved_ops);
-            let _ = h;
-            ops.extend(cell_ops);
-            cx += *w;
-        }
-        (ops, row_h)
-    }
-
-    /// 统计行内内容在给定宽度下折成几行（用于表格行高）。
-    fn count_wrapped_lines(&mut self, inlines: &[Inline], base: &RunStyle, avail: i32) -> i32 {
-        if inlines.is_empty() {
-            return 1;
-        }
-        let mut pieces: Vec<Piece> = Vec::new();
-        self.build_pieces(inlines, base, &mut pieces);
-        let mut lines = 1;
-        let mut line_w = 0;
-        for p in &pieces {
-            match &p.kind {
-                PieceKind::HardBreak => {
-                    lines += 1;
-                    line_w = 0;
-                }
-                PieceKind::Space(_) => {
-                    if line_w > 0 && line_w + p.width <= avail {
-                        line_w += p.width;
-                    } else if line_w == 0 {
-                        // 行首空格忽略
-                    } else {
-                        lines += 1;
-                        line_w = 0;
-                    }
-                }
-                _ => {
-                    if line_w > 0 && line_w + p.width > avail {
-                        lines += 1;
-                        line_w = p.width;
-                    } else {
-                        line_w += p.width;
-                    }
-                }
+        let mut table = vec![Op::Rect { x, y: top, w: table_w, h: border, color: outer }];
+        self.in_cell = true;
+        for (i, row) in std::iter::once(head).chain(rows.iter().map(Vec::as_slice)).enumerate() {
+            let style = if i == 0 { &head_style } else { &body_style };
+            if i > 0 {
+                self.positions.push((row_offsets[i - 1], cur));
             }
+            let mut row_h = (style.px as f32 * 1.9).round() as i32;
+            let mut cx = x;
+            let mut cells = Vec::with_capacity(cols);
+            for (ci, &width) in widths.iter().enumerate() {
+                let cell = row.get(ci).map(Vec::as_slice).unwrap_or(&[]);
+                let align = aligns.get(ci).copied().unwrap_or(Align::None);
+                let start = self.ops.len();
+                let h = self.layout_inlines(cell, cx + pad_x, cur + pad_y, width - 2 * pad_x, style, 1.9, align);
+                row_h = row_h.max(h);
+                cells.push((cx, width, self.ops.split_off(start)));
+                cx += width;
+            }
+            if i == 0 {
+                table.push(Op::Rect {
+                    x, y: cur + border, w: table_w, h: row_h + 2 * pad_y - border,
+                    color: mix(self.theme.bg, self.theme.paper_warm, 0.5),
+                });
+            }
+            for (left, width, ops) in cells {
+                table.push(Op::Clip {
+                    x: left + border, y: cur + pad_y, w: width - 2 * border, h: row_h, ops,
+                });
+            }
+            cur += row_h + 2 * pad_y;
+            table.push(Op::Rect {
+                x, y: cur - border, w: table_w, h: border,
+                color: if i == rows.len() { outer } else { inner },
+            });
         }
-        lines
+        self.in_cell = false;
+        let mut cx = x;
+        for (i, width) in widths.iter().enumerate() {
+            table.push(Op::Rect {
+                x: cx, y: top, w: border, h: cur - top, color: if i == 0 { outer } else { inner },
+            });
+            cx += width;
+        }
+        table.push(Op::Rect { x: cx - border, y: top, w: border, h: cur - top, color: outer });
+        if bar > 0 {
+            let index = self.strips.len();
+            self.strips.push(Strip {
+                x, y, w: avail, h: cur - top, bar, full: table_w, offset: 0, fit: None, scaled: false,
+            });
+            self.ops.push(Op::Strip { index, ops: table });
+        } else {
+            self.ops.extend(table);
+        }
+        cur - y
     }
 
     /// 估算一段行内在单行、不折行时的总宽度（用于表格列宽估算）。
     fn measure_inlines_single_line(&mut self, inlines: &[Inline], base: &RunStyle) -> i32 {
+        let avail = self.content_w;
         let mut pieces: Vec<Piece> = Vec::new();
-        self.build_pieces(inlines, base, &mut pieces);
+        self.build_pieces(inlines, base, avail, &mut pieces);
         pieces
             .iter()
             .filter(|p| !matches!(p.kind, PieceKind::HardBreak))
@@ -1793,6 +1581,20 @@ impl<'a> Layouter<'a> {
         result
     }
 
+    fn wide_math(&mut self, bmp: usize, x: i32, y: i32, avail: i32) -> i32 {
+        let (w, h) = (self.bitmaps[bmp].w, self.bitmaps[bmp].h);
+        let bar = self.px(22.0);
+        let index = self.strips.len();
+        self.strips.push(Strip {
+            x, y, w: avail, h, bar, full: w, offset: 0, fit: Some(bmp), scaled: true,
+        });
+        self.ops.push(Op::Strip {
+            index,
+            ops: vec![Op::Bitmap { x, y: y + bar, w, h, bmp }],
+        });
+        bar + h
+    }
+
     /// 公式渲染失败时以错误样式显示源码块。
     fn math_error_block(&mut self, tex: &str, x: i32, y: i32, avail: i32) -> i32 {
         let style = RunStyle {
@@ -1843,7 +1645,6 @@ impl<'a> Layouter<'a> {
         let path = resolve_image_path(src, &self.base_dir)?;
         let key = path.to_string_lossy().to_string();
         // 缩放后的显示宽度只由排版宽度决定；缓存中保存的是“已按当前排版”的位图，key 包含列宽
-        let cache_key = format!("{}|{}|{}", key, self.content_w, self.scale);
         let avail = (self.content_w - self.px(32.0)).max(40);
         // 原版图片默认占容器 50%；小图按原始尺寸显示，大图按 50% 缩小
         let desired_w = match html_width {
@@ -1851,13 +1652,14 @@ impl<'a> Layouter<'a> {
             _ => (avail as f32 * 0.5).round() as i32,
         }
         .clamp(self.px(16.0), avail);
+        let cache_key = format!("{key}|{desired_w}");
         if let Some(&cached) = self.image_cache.get(&cache_key) {
             return match cached {
                 Some(idx) => {
                     let b = &self.bitmaps[idx];
                     Some((Some(idx), b.w, b.h))
                 }
-                None => Some((None, desired_w, self.px(40.0))),
+                None => None,
             };
         }
         let result = self.decode_image(&path, desired_w);
@@ -1977,44 +1779,53 @@ impl<'a> Layouter<'a> {
 
     // -- 行内排版 ----------------------------------------------------------
 
+    fn link_target(&self, raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        if raw.starts_with('#') {
+            let key = percent_decode(raw).to_lowercase();
+            return self.targets.contains_key(&key).then_some(key);
+        }
+        super::web_link(raw).then(|| raw.to_owned())
+    }
+
     /// 把行内节点展开为片段（文字按词/CJK 单字切分便于折行）。
-    fn build_pieces(&mut self, inlines: &[Inline], base: &RunStyle, out: &mut Vec<Piece>) {
+    fn build_pieces(&mut self, inlines: &[Inline], base: &RunStyle, avail: i32, out: &mut Vec<Piece>) {
         for node in inlines {
             match node {
+                Inline::SummaryMarker => out.push(Piece {
+                    kind: PieceKind::SummaryMarker { size: base.px, color: base.color },
+                    width: base.px + self.px(3.0),
+                }),
                 Inline::Text { text, style } => {
-                    let run = self.inline_to_run(style, base);
-                    let bg = if style.code {
-                        Some(self.theme.code_bg)
-                    } else if style.mark {
-                        Some(self.theme.bamboo_mist)
+                    let link = style.link_url.as_deref().and_then(|url| self.link_target(url));
+                    let mut run = self.inline_to_run(style, base);
+                    if style.link && link.is_none() {
+                        run.underline = false;
+                        run.color = base.color;
+                    }
+                    let bg = style.background.or_else(|| {
+                        if style.code { Some(self.theme.code_bg) }
+                        else if style.mark { Some(self.theme.bamboo_mist) }
+                        else { None }
+                    });
+                    if let Some(color) = style.background {
+                        let luminance = |color| {
+                            let (r, g, b) = rgb(color);
+                            let linear = |v: u8| ((v as f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+                            linear(r) * 0.2126 + linear(g) * 0.7152 + linear(b) * 0.0722
+                        };
+                        let bg_l = luminance(color);
+                        let fg_l = luminance(run.color);
+                        if (fg_l.max(bg_l) + 0.05) / (fg_l.min(bg_l) + 0.05) < 4.5 {
+                            run.color = if bg_l > 0.179 { 0 } else { 0xffffff };
+                        }
+                    }
+                    if style.code {
+                        self.push_wrapped_text(text.clone(), run, bg, self.px(3.0), style.sup,
+                            style.sub, link, avail, out);
                     } else {
-                        None
-                    };
-                    // 行内代码：等宽底色块，左右留少量内边距；普通文本换行处由折行器处理
-                    let pad = if style.code { self.px(3.0) } else { 0 };
-                    let link = if style.link {
-                        style.link_url.clone()
-                    } else {
-                        None
-                    };
-                    self.push_text_pieces(text, run, bg, pad, style.sup, style.sub, link, out);
-                }
-                Inline::Code(code) => {
-                    let mut s = InlineStyle::default();
-                    s.code = true;
-                    let run = self.inline_to_run(&s, base);
-                    let pad = self.px(3.0);
-                    // 行内代码不折词（保持原样，过长时由折行逻辑在必要时按字符硬拆）
-                    self.push_text_pieces(
-                        code,
-                        run,
-                        Some(self.theme.code_bg),
-                        pad,
-                        false,
-                        false,
-                        None,
-                        out,
-                    );
+                        self.push_text_pieces(text, run, bg, 0, style.sup, style.sub, link, avail, out);
+                    }
                 }
                 Inline::SoftBreak => {
                     let w = self.measure(&self.inline_to_run(&InlineStyle::default(), base), " ");
@@ -2040,11 +1851,12 @@ impl<'a> Layouter<'a> {
                         width: size + gap,
                     });
                 }
-                Inline::Math { tex } => {
+                Inline::Math { tex, display } => {
                     let size = self.font_px(1.1);
-                    match self.math_bitmap(tex, false, size, self.theme.ink_soft) {
+                    match self.math_bitmap(tex, display.is_some(), size, self.theme.ink_soft) {
                         Some((idx, w, h)) => {
                             let gap = self.px(2.0);
+                            let (w, h) = fit_width(w, h, avail - gap);
                             out.push(Piece {
                                 kind: PieceKind::Math { bmp: idx, w, h },
                                 width: w + gap,
@@ -2062,16 +1874,17 @@ impl<'a> Layouter<'a> {
                                 color: 0xdc2626,
                             };
                             let text = format!("${tex}$");
-                            self.push_text_pieces(&text, run, None, 0, false, false, None, out);
+                            self.push_text_pieces(&text, run, None, 0, false, false, None, avail, out);
                         }
                     }
                 }
-                Inline::Image { src, alt, width } => {
+                Inline::Image { src, alt, width, link } => {
+                    let link = link.as_deref().and_then(|url| self.link_target(url));
                     match self.image_piece(src, alt, *width, base) {
-                        Some((bmp, w, h)) => out.push(Piece {
-                            kind: PieceKind::Image { bmp, w, h },
-                            width: w,
-                        }),
+                        Some((bmp, w, h)) => {
+                            let (w, h) = fit_width(w, h, avail);
+                            out.push(Piece { kind: PieceKind::Image { bmp, w, h, link }, width: w });
+                        }
                         None => {
                             let run = RunStyle {
                                 italic: true,
@@ -2080,17 +1893,18 @@ impl<'a> Layouter<'a> {
                             };
                             let label = if alt.is_empty() { src } else { alt };
                             let text = format!("[图片：{label}]");
-                            self.push_text_pieces(&text, run, None, 0, false, false, None, out);
+                            self.push_text_pieces(&text, run, None, 0, false, false, link, avail, out);
                         }
                     }
                 }
                 Inline::FootnoteRef(label) => {
                     let mut s = InlineStyle::default();
-                    s.link = true;
+                    let link = self.link_target(&format!("#fn-{label}"));
+                    s.link = link.is_some();
                     let mut run = self.inline_to_run(&s, base);
                     run.px = (run.px as f32 * 0.8).round().max(1.0) as i32;
                     let text = format!("[{label}]");
-                    self.push_text_pieces(&text, run, None, 0, false, false, None, out);
+                    self.push_text_pieces(&text, run, None, 0, false, false, link, avail, out);
                 }
             }
         }
@@ -2107,6 +1921,7 @@ impl<'a> Layouter<'a> {
         sup: bool,
         sub: bool,
         link: Option<String>,
+        avail: i32,
         out: &mut Vec<Piece>,
     ) {
         // 先按空白/CJK/标点边界切分为原始词元，再按行宽拆分超长词元
@@ -2116,13 +1931,13 @@ impl<'a> Layouter<'a> {
                 return;
             }
             let w = std::mem::take(word);
-            lay.push_wrapped_text(w, run, bg, pad, sup, sub, link.clone(), out);
+            lay.push_wrapped_text(w, run, bg, pad, sup, sub, link.clone(), avail, out);
         };
         for c in text.chars() {
             if c == '\t' {
                 flush(&mut word, self, out);
                 let spaces = "    ".to_string();
-                self.push_wrapped_text(spaces, run, bg, pad, sup, sub, link.clone(), out);
+                self.push_wrapped_text(spaces, run, bg, pad, sup, sub, link.clone(), avail, out);
             } else if c == '\r' {
                 continue;
             } else if c == '\n' {
@@ -2143,6 +1958,7 @@ impl<'a> Layouter<'a> {
                         sup,
                         sub,
                         link.clone(),
+                        avail,
                         out,
                     );
                 } else {
@@ -2189,58 +2005,33 @@ impl<'a> Layouter<'a> {
         sup: bool,
         sub: bool,
         link: Option<String>,
+        avail: i32,
         out: &mut Vec<Piece>,
     ) {
-        let avail = (self.content_w - self.px(32.0)).max(40);
-        let w = self.measure(&run, &text) + pad * 2;
-        if w <= avail || text.chars().count() <= 1 {
+        let width = self.measure(&run, &text) + pad * 2;
+        let push = |text: String, width, out: &mut Vec<Piece>| {
             out.push(Piece {
-                kind: PieceKind::Text {
-                    text,
-                    style: run,
-                    bg,
-                    pad,
-                    sup,
-                    sub,
-                    link,
-                },
-                width: w,
+                kind: PieceKind::Text { text, style: run, bg, pad, sup, sub, link: link.clone() },
+                width,
             });
+        };
+        if width <= avail {
+            push(text, width, out);
             return;
         }
-        // 超长词：贪心按字符切分
-        let chars: Vec<char> = text.chars().collect();
-        let mut idx = 0usize;
-        while idx < chars.len() {
-            let mut chunk = String::new();
-            let mut chunk_w = 0i32;
-            while idx < chars.len() {
-                chunk.push(chars[idx]);
-                let cw = self.measure(&run, &chunk) + pad * 2;
-                if cw > avail && chunk.chars().count() > 1 {
-                    chunk.pop();
-                    break;
-                }
-                chunk_w = cw;
-                idx += 1;
+        let mut line = String::new();
+        let mut line_w = pad * 2;
+        for ch in text.chars() {
+            let advance = self.measure(&run, ch.encode_utf8(&mut [0; 4]));
+            if !line.is_empty() && line_w + advance > avail {
+                push(std::mem::take(&mut line), line_w, out);
+                line_w = pad * 2;
             }
-            if chunk.is_empty() {
-                chunk.push(chars[idx]);
-                idx += 1;
-                chunk_w = self.measure(&run, &chunk) + pad * 2;
-            }
-            out.push(Piece {
-                kind: PieceKind::Text {
-                    text: chunk,
-                    style: run,
-                    bg,
-                    pad,
-                    sup,
-                    sub,
-                    link: link.clone(),
-                },
-                width: chunk_w,
-            });
+            line.push(ch);
+            line_w += advance;
+        }
+        if !line.is_empty() {
+            push(line, line_w, out);
         }
     }
 
@@ -2258,216 +2049,90 @@ impl<'a> Layouter<'a> {
     ) -> i32 {
         let line_h = ((base.px as f32) * line_height).round().max(1.0) as i32;
         let mut pieces: Vec<Piece> = Vec::new();
-        self.build_pieces(inlines, base, &mut pieces);
+        self.build_pieces(inlines, base, avail, &mut pieces);
+        // 任务框占用列表标记列，续行和子列表从正文起点排版。
+        let pieces = match pieces.split_first() {
+            Some((marker, rest)) if matches!(marker.kind, PieceKind::Task { .. }) => {
+                let mut marker_x = x - marker.width;
+                self.emit_piece(marker, &mut marker_x, y, line_h);
+                rest
+            }
+            _ => pieces.as_slice(),
+        };
         if pieces.is_empty() {
             return line_h;
         }
 
         // 图片独占段落（段落中只有图片与空白/换行）：按块居中排列
-        let has_image = pieces
-            .iter()
-            .any(|p| matches!(p.kind, PieceKind::Image { .. }));
-        let only_images = has_image
-            && pieces.iter().all(|p| {
-                matches!(
-                    p.kind,
-                    PieceKind::Image { .. } | PieceKind::Space(_) | PieceKind::HardBreak
-                )
-            });
-        if only_images {
-            let mut cur_y = y;
-            let mut first = true;
-            for p in &pieces {
-                if let PieceKind::Image { bmp, w, h } = &p.kind {
-                    if !first {
-                        cur_y += self.px(8.0);
+        let mut top = y;
+        let mut start = 0;
+        let mut width = 0;
+        for (i, piece) in pieces.iter().enumerate() {
+            if let PieceKind::Math { bmp, .. } = piece.kind {
+                if self.bitmaps[bmp].w > avail && !self.in_cell {
+                    if width > 0 {
+                        top += self.emit_line(&pieces[start..i], x, top, avail, line_h, align);
                     }
-                    first = false;
-                    cur_y += self.px(8.0);
-                    let bx = x + (avail - *w).max(0) / 2;
-                    match bmp {
-                        Some(idx) => {
-                            self.ops.push(Op::Bitmap {
-                                x: bx,
-                                y: cur_y,
-                                w: *w,
-                                h: *h,
-                                bmp: *idx,
-                            });
-                        }
-                        None => {
-                            self.image_placeholder(x, cur_y, avail, *w, *h);
-                        }
-                    }
-                    cur_y += *h;
+                    top += self.wide_math(bmp, x, top, avail);
+                    width = 0;
+                    start = i + 1;
+                    continue;
                 }
             }
-            if !first {
-                cur_y += self.px(8.0);
+            let image = matches!(piece.kind, PieceKind::Image { .. });
+            let hard_break = matches!(piece.kind, PieceKind::HardBreak);
+            if width > 0 && (image || hard_break || (width + piece.width > avail
+                && !matches!(piece.kind, PieceKind::Space(_)))) {
+                top += self.emit_line(&pieces[start..i], x, top, avail, line_h, align);
+                width = 0;
+                start = i;
             }
-            return cur_y - y;
+            if image {
+                let gap = self.px(6.0);
+                top += gap;
+                top += self.emit_line(&pieces[i..=i], x, top, avail, 0, Align::Center);
+                top += gap;
+                start = i + 1;
+            } else if hard_break {
+                if i > 0 && matches!(pieces[i - 1].kind, PieceKind::HardBreak) {
+                    top += line_h;
+                }
+                start = i + 1;
+            } else if width == 0 && matches!(piece.kind, PieceKind::Space(_)) {
+                start = i + 1;
+            } else {
+                width += piece.width;
+            }
         }
+        if width > 0 {
+            top += self.emit_line(&pieces[start..], x, top, avail, line_h, align);
+        }
+        (top - y).max(line_h)
+    }
 
-        // 逐片段贪心折行
-        let mut line_start = 0usize;
-        let mut line_w = 0i32;
-        let mut line_top = y;
-        let mut cur_x = x;
-        let mut i = 0usize;
-        let right = x + avail;
-
-        let emit_line = |lay: &mut Self,
-                         pieces: &[Piece],
-                         start: usize,
-                         end: usize,
-                         line_top: i32,
-                         line_h: i32,
-                         align: Align,
-                         avail: i32,
-                         x: i32| {
-            // 去掉首尾空白
-            let mut s = start;
-            let mut e = end;
-            while s < e && matches!(pieces[s].kind, PieceKind::Space(_)) {
-                s += 1;
+    fn emit_line(&mut self, mut pieces: &[Piece], x: i32, y: i32, avail: i32, mut height: i32, align: Align) -> i32 {
+        while matches!(pieces.last().map(|p| &p.kind), Some(PieceKind::Space(_))) {
+            pieces = &pieces[..pieces.len() - 1];
+        }
+        let width = pieces.iter().map(|p| p.width).sum::<i32>();
+        for p in pieces {
+            match p.kind {
+                PieceKind::Math { h, .. } => height = height.max(h + self.px(4.0)),
+                PieceKind::Image { h, .. } => height = height.max(h),
+                _ => {}
             }
-            while e > s && matches!(pieces[e - 1].kind, PieceKind::Space(_)) {
-                e -= 1;
-            }
-            if s >= e {
-                return;
-            }
-            let line_w: i32 = pieces[s..e].iter().map(|p| p.width).sum();
-            let offset = match align {
-                Align::Center => ((avail - line_w) / 2).max(0),
-                Align::Right => (avail - line_w).max(0),
-                _ => 0,
-            };
-            let mut cx = x + offset;
-            let ops_start = lay.ops.len();
-            for p in &pieces[s..e] {
-                lay.emit_piece(p, &mut cx, line_top, line_h);
-            }
-            // 合并本行相邻且同色的底色块（行内代码会被切成逐字/逐词片段，不合并会画出一串独立小框）
-            merge_row_backgrounds(&mut lay.ops, ops_start);
+        }
+        let mut cx = x + match align {
+            Align::Center => ((avail - width) / 2).max(0),
+            Align::Right => (avail - width).max(0),
+            _ => 0,
         };
-
-        while i < pieces.len() {
-            match &pieces[i].kind {
-                PieceKind::HardBreak => {
-                    emit_line(
-                        self, &pieces, line_start, i, line_top, line_h, align, avail, x,
-                    );
-                    line_top += line_h;
-                    cur_x = x;
-                    line_w = 0;
-                    i += 1;
-                    line_start = i;
-                }
-                PieceKind::Space(_) => {
-                    // 行首空格忽略；行中空格宽度允许超出（折行时会在下一词回退去掉）
-                    if line_w > 0 {
-                        line_w += pieces[i].width;
-                        cur_x += pieces[i].width;
-                    }
-                    i += 1;
-                }
-                _ => {
-                    let pw = pieces[i].width;
-                    // 图片片段总是另起一行，除非是行首且能放下
-                    if matches!(pieces[i].kind, PieceKind::Image { .. }) {
-                        if line_w > 0 {
-                            emit_line(
-                                self, &pieces, line_start, i, line_top, line_h, align, avail, x,
-                            );
-                            line_top += line_h;
-                            cur_x = x;
-                            line_w = 0;
-                            line_start = i;
-                        }
-                    } else if line_w > 0 && cur_x + pw > right {
-                        // 放不下：结束当前行（不包含本片段）
-                        emit_line(
-                            self, &pieces, line_start, i, line_top, line_h, align, avail, x,
-                        );
-                        line_top += line_h;
-                        cur_x = x;
-                        line_w = 0;
-                        line_start = i;
-                    }
-                    // 片段宽度超过整行可用宽度（行首）：按比例缩小图片，或在 emit_piece 中裁剪
-                    if pw > avail && matches!(pieces[i].kind, PieceKind::Image { .. }) {
-                        // 超大图片：在可用宽度内缩放
-                        if let PieceKind::Image { bmp, w, h } = &pieces[i].kind {
-                            let nw = avail.max(1);
-                            let nh =
-                                ((*h as f32) * (nw as f32) / (*w as f32)).round().max(1.0) as i32;
-                            let bx = x;
-                            match bmp {
-                                Some(idx) => {
-                                    self.ops.push(Op::Bitmap {
-                                        x: bx,
-                                        y: line_top,
-                                        w: nw,
-                                        h: nh,
-                                        bmp: *idx,
-                                    });
-                                }
-                                None => self.image_placeholder(x, line_top, avail, nw, nh),
-                            }
-                            line_top += nh + self.px(8.0);
-                            line_start = i + 1;
-                            i += 1;
-                            cur_x = x;
-                            line_w = 0;
-                            continue;
-                        }
-                    }
-                    // 图片在行内（与文字混排）：先结束当前行，单独居中/左对齐绘制
-                    if let PieceKind::Image { .. } = &pieces[i].kind {
-                        // 上面的 line_w>0 已处理结束当前行；此处 line_w==0
-                        let pw2 = pieces[i].width;
-                        emit_line(
-                            self,
-                            &pieces,
-                            line_start,
-                            i + 1,
-                            line_top,
-                            line_h,
-                            Align::None,
-                            avail,
-                            x,
-                        );
-                        line_top += line_h;
-                        cur_x = x;
-                        line_w = 0;
-                        line_start = i + 1;
-                        let _ = pw2;
-                        i += 1;
-                        continue;
-                    }
-                    cur_x += pw;
-                    line_w += pw;
-                    i += 1;
-                }
-            }
+        let start = self.ops.len();
+        for p in pieces {
+            self.emit_piece(p, &mut cx, y, height);
         }
-        // 最后一行
-        if line_start < pieces.len() {
-            emit_line(
-                self,
-                &pieces,
-                line_start,
-                pieces.len(),
-                line_top,
-                line_h,
-                align,
-                avail,
-                x,
-            );
-            line_top += line_h;
-        }
-        line_top - y
+        merge_row_backgrounds(&mut self.ops, start);
+        height
     }
 
     /// 绘制一个行内片段。
@@ -2495,12 +2160,13 @@ impl<'a> Layouter<'a> {
                         stroke: 0,
                     });
                 }
+                let center = line_top + ((line_h - style.px) as f32 * 0.42).round() as i32;
                 let ty = if *sup {
-                    line_top - self.px(2.0)
+                    center - style.px / 2
                 } else if *sub {
-                    line_top + self.px(4.0)
+                    center + style.px / 3
                 } else {
-                    line_top + ((line_h - style.px) as f32 * 0.42).round() as i32
+                    center
                 };
                 let tx = *cx + *pad;
                 if let Some(url) = link {
@@ -2517,6 +2183,16 @@ impl<'a> Layouter<'a> {
                     y: ty,
                     text: text.clone(),
                     style: *style,
+                });
+                *cx += p.width;
+            }
+            PieceKind::SummaryMarker { size, color } => {
+                self.ops.push(Op::Icon {
+                    kind: crate::icons::IconKind::ChevronDown,
+                    x: *cx,
+                    y: line_top + (line_h - size) / 2,
+                    size: *size,
+                    color: *color,
                 });
                 *cx += p.width;
             }
@@ -2593,8 +2269,11 @@ impl<'a> Layouter<'a> {
                 });
                 *cx += p.width;
             }
-            PieceKind::Image { bmp, w, h } => {
+            PieceKind::Image { bmp, w, h, link } => {
                 let by = line_top + (line_h - *h) / 2;
+                if let Some(url) = link {
+                    self.links.push(LinkHit { url: url.clone(), x: *cx, y: by, w: *w, h: *h });
+                }
                 match bmp {
                     Some(idx) => {
                         self.ops.push(Op::Bitmap {
@@ -2691,6 +2370,8 @@ fn merge_row_backgrounds(ops: &mut Vec<Op>, start: usize) {
             }
         }
     }
+    // 颜色分组顺序与指令顺序无关，删除前必须恢复下标顺序。
+    remove.sort_unstable();
     for i in remove.into_iter().rev() {
         ops.remove(i);
     }
@@ -2704,6 +2385,7 @@ struct Piece {
 
 /// 片段种类。
 enum PieceKind {
+    SummaryMarker { size: i32, color: u32 },
     Text {
         text: String,
         style: RunStyle,
@@ -2726,15 +2408,16 @@ enum PieceKind {
         h: i32,
     },
     Image {
+        link: Option<String>,
         bmp: Option<usize>,
         w: i32,
         h: i32,
     },
 }
 
-/// 判断字符是否为宽字符（CJK 等），用于等宽字体下的列宽估算与断行。
-fn is_wide(c: char) -> bool {
-    is_cjk(c)
+fn fit_width(w: i32, h: i32, avail: i32) -> (i32, i32) {
+    let width = w.min(avail.max(1));
+    (width, (h as f32 * width as f32 / w.max(1) as f32).round().max(1.0) as i32)
 }
 
 /// 判断字符是否为 CJK 或全角标点（可在任意位置断行）。

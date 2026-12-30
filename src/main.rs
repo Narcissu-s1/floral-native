@@ -13,6 +13,7 @@ mod pad;
 mod preview;
 mod shared;
 mod storage;
+mod text;
 
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,

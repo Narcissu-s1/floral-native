@@ -384,19 +384,19 @@ pub const FORMAT_BUTTONS: [FormatAction; 10] = [
 ];
 
 impl FormatAction {
-    /// 工具栏显示字符与悬停提示。
-    pub fn glyph(&self) -> &'static str {
+    pub fn icon(&self) -> crate::icons::IconKind {
+        use crate::icons::IconKind;
         match self {
-            FormatAction::Bold => "B",
-            FormatAction::Italic => "I",
-            FormatAction::Heading => "H",
-            FormatAction::Hr => "—",
-            FormatAction::Ul => "•",
-            FormatAction::Ol => "1.",
-            FormatAction::Code => "</>",
-            FormatAction::Quote => "❝",
-            FormatAction::InlineMath => "∑",
-            FormatAction::BlockMath => "∫",
+            Self::Bold => IconKind::Bold,
+            Self::Italic => IconKind::Italic,
+            Self::Heading => IconKind::Heading,
+            Self::Hr => IconKind::Minimize,
+            Self::Ul => IconKind::ListBullet,
+            Self::Ol => IconKind::ListNumber,
+            Self::Code => IconKind::Code,
+            Self::Quote => IconKind::Quote,
+            Self::InlineMath => IconKind::Sum,
+            Self::BlockMath => IconKind::Integral,
         }
     }
     pub fn tip(&self) -> &'static str {

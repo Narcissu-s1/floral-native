@@ -655,7 +655,7 @@ fn paint_tile(dc: HDC, st: &mut PadState, area: RECT) {
 /// 在磁贴正文区域内逐行绘制纯文本（自动折行 + 垂直滚动偏移）。
 fn draw_tile_text(hdc: HDC, st: &PadState, clip: &RECT, color: Color) -> i32 {
     use windows_sys::Win32::Graphics::Gdi::{
-        GetTextExtentPoint32W, IntersectClipRect, RestoreDC, SaveDC,
+        IntersectClipRect, RestoreDC, SaveDC,
     };
     let s = st.dpi as f32 / 96.0;
     let line_h = ((st.font_size as f32) * 1.8 * s).round() as i32;
@@ -686,9 +686,8 @@ fn draw_tile_text(hdc: HDC, st: &PadState, clip: &RECT, color: Color) -> i32 {
         for ch in paragraph.chars() {
             let mut buf = [0u16; 2];
             let units = ch.encode_utf16(&mut buf);
-            let mut size = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
-            unsafe { GetTextExtentPoint32W(hdc, units.as_ptr(), units.len() as i32, &mut size) };
-            if line_width + size.cx > max_width && !line.is_empty() {
+            let width = crate::text::measure(hdc, units);
+            if line_width + width > max_width && !line.is_empty() {
                 if y + line_h >= clip.top {
                     draw_line(hdc, &line, clip.left, y, line_h);
                 }
@@ -700,7 +699,7 @@ fn draw_tile_text(hdc: HDC, st: &PadState, clip: &RECT, color: Color) -> i32 {
                 }
             }
             line.push(ch);
-            line_width += size.cx;
+            line_width += width;
         }
         if !line.is_empty() && y + line_h >= clip.top && y <= clip.bottom {
             draw_line(hdc, &line, clip.left, y, line_h);
@@ -714,19 +713,7 @@ fn draw_tile_text(hdc: HDC, st: &PadState, clip: &RECT, color: Color) -> i32 {
 /// 在指定行位置输出一行文本（左对齐、单行）。
 fn draw_line(hdc: HDC, line: &str, x: i32, y: i32, line_h: i32) {
     let wide: Vec<u16> = line.encode_utf16().collect();
-    if wide.is_empty() {
-        return;
-    }
-    let mut rc = rect(x, y, x + 4000, y + line_h);
-    unsafe {
-        DrawTextW(
-            hdc,
-            wide.as_ptr(),
-            wide.len() as i32,
-            &mut rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-    }
+    crate::text::draw(hdc, &wide, x, y, Some(line_h));
 }
 
 // ── 通用绘图工具 ────────────────────────────────────────────────────

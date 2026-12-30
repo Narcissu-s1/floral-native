@@ -7,7 +7,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer, MoveWindow, PostMessageW,
+    AppendMenuW, MF_CHECKED, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer, MoveWindow, PostMessageW,
     SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
 };
@@ -1327,15 +1327,12 @@ pub fn show_note_menu(hwnd: HWND, note_id: &str) {
         AppendMenuW(menu, 0, super::input::CMD_NOTE_CLEAN_IMAGES, clean.as_ptr());
         let move_to = wide("移动到分类");
         let sub = CreatePopupMenu();
-        let mut labels: Vec<Vec<u16>> = Vec::new();
         for (i, t) in targets.iter().enumerate() {
             let label = if i == 0 { "未分类".to_string() } else { t.clone() };
             let is_current = if i == 0 { current_category.is_empty() } else { label == current_category };
             let w = wide(&label);
-            let marked = wide(&format!("{}{}", if is_current { "✓ " } else { "" }, label));
-            AppendMenuW(sub, 0, super::input::CMD_CAT_MOVE_BASE + i, marked.as_ptr());
-            labels.push(w);
-            let _ = label;
+            let flags = if is_current { MF_CHECKED } else { 0 };
+            AppendMenuW(sub, flags, super::input::CMD_CAT_MOVE_BASE + i, w.as_ptr());
         }
         AppendMenuW(menu, 0x10, sub as usize, move_to.as_ptr());
         AppendMenuW(menu, 0x800, 0, std::ptr::null());

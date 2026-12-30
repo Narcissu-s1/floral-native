@@ -123,15 +123,8 @@ fn paint_titlebar(hdc: HDC, state: &MainState, layout: &Layout) {
         title = tr("无标题笔记").to_owned();
     }
     let dash_x = brand_rc.right + layout.px(8.0);
-    gfx::text(
-        hdc,
-        "—",
-        rect(dash_x, t.top, dash_x + layout.px(20.0), t.bottom),
-        p.ink_ghost,
-        &title_font,
-        0,
-        false,
-    );
+    let dash_y = (t.top + t.bottom) / 2;
+    gfx::line(hdc, dash_x, dash_y, dash_x + layout.px(12.0), dash_y, p.ink_ghost, 1);
     let name_left = dash_x + layout.px(24.0);
     let name_right = layout.btn_quicknote.left - layout.px(12.0);
     if name_right > name_left {
@@ -844,14 +837,11 @@ fn paint_main(hdc: HDC, state: &MainState, layout: &Layout) {
 
     // ---- 格式工具条 ----
     if state.view_mode != ViewMode::Preview {
-        // 字号略小：13px 加粗
-        let glyph_font = gfx::ui_font(layout.px(13.0), 600, false);
         for (i, action) in super::model::FORMAT_BUTTONS.iter().enumerate() {
             let rc = layout.format_buttons[i];
             if state.hover == HoverId::FormatButton(i) {
                 gfx::round_rect(hdc, rc, layout.px(7.0), p.hover, None);
             }
-            let glyph = action.glyph();
             // 亮色：格式工具统一淡灰；深色保持原配色（公式为竹绿）
             let color = if state.is_dark {
                 match action {
@@ -861,13 +851,10 @@ fn paint_main(hdc: HDC, state: &MainState, layout: &Layout) {
             } else {
                 p.ink_faint
             };
-            let font = if *action == FormatAction::Italic {
-                gfx::ui_font(layout.px(13.0), 600, true)
-            } else {
-                let _ = &glyph_font;
-                gfx::ui_font(layout.px(13.0), 600, false)
-            };
-            gfx::text(hdc, glyph, rc, color, &font, 1, false);
+            gfx::icon(
+                hdc, action.icon(), (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2,
+                layout.px(16.0), color,
+            );
         }
     }
 

@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW,
+    LoadCursorW, SetCursor, IDC_HAND, PostMessageW, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SB_BOTTOM, SB_ENDSCROLL,
     SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
     SW_SHOWNORMAL, WM_APP,
@@ -438,11 +438,13 @@ pub(crate) unsafe extern "system" fn preview_wndproc(
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => 0,
         WM_MOUSEMOVE => {
-            // 悬停复制按钮时给出视觉反馈；仅在状态变化时重绘
+            // 自绘控件与链接共享指针反馈。
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let changed = with_state(hwnd, |st| {
                 let hover = st.preview.hit_copy(x, y);
+                let pointer = hover.is_some() || st.preview.hit_test(x, y).is_some();
+                SetCursor(LoadCursorW(std::ptr::null_mut(), if pointer { IDC_HAND } else { IDC_ARROW }));
                 if hover != st.preview.hover_copy {
                     st.preview.hover_copy = hover;
                     true
@@ -567,6 +569,7 @@ fn handle_keydown(hwnd: HWND, wparam: WPARAM) {
 
 /// 点击命中的动作（在释放窗口状态借用后执行）。
 enum ClickAction {
+    Anchor(usize),
     Task {
         parent: HWND,
         offset: usize,
@@ -608,6 +611,15 @@ fn handle_click(hwnd: HWND, lparam: LPARAM) {
                 })
             }
             Some(super::doc::Hit::Link(url)) => Some(ClickAction::Link(url)),
+            Some(super::doc::Hit::Navigate(action)) => {
+                st.preview.navigate(action);
+                sync_scrollbar(st);
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+                if let super::doc::Navigation::Anchor(offset) = action {
+                    return Some(ClickAction::Anchor(offset));
+                }
+                None
+            }
             None => None,
         }
     })
@@ -627,6 +639,7 @@ fn handle_click(hwnd: HWND, lparam: LPARAM) {
                 SendMessageW(parent, WM_APP_PREVIEW_TASK, offset, desired as LPARAM);
             }
         }
+        ClickAction::Anchor(offset) => dispatch_user_scroll(hwnd, Some(offset)),
         ClickAction::Link(url) => {
             open_link(&url);
         }
@@ -693,9 +706,7 @@ pub(super) fn write_clipboard_unicode(hwnd: HWND, text: &str) -> bool {
 /// 打开链接：仅允许 http/https，使用系统默认浏览器（`ShellExecuteW open`）。
 pub(super) fn open_link(url: &str) {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    // 仅打开网页链接；站内锚点等其它地址忽略
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    if !super::web_link(trimmed) {
         return;
     }
     let verb = wide("open");

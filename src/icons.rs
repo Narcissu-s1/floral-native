@@ -84,6 +84,21 @@ impl Dib {
 /// 图标种类枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
+    Bold,
+    Italic,
+    Heading,
+    ListBullet,
+    ListNumber,
+    Code,
+    Quote,
+    Sum,
+    Integral,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+    ZoomIn,
+    ZoomOut,
     Search,
     Plus,
     Import,
@@ -123,6 +138,21 @@ impl IconKind {
                 let cx = if on {23} else {9};
                 return format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect x="0" y="7" width="32" height="18" rx="9" fill="#{color:06x}"/><circle cx="{cx}" cy="16" r="7" fill="white"/></svg>"##);
             }
+            Self::Bold => "M6 4h7a4 4 0 0 1 0 8H6m7 0h1a4 4 0 0 1 0 8H6V4",
+            Self::Italic => "M10 4h9M5 20h9M15 4 9 20",
+            Self::Heading => "M5 4v16M19 4v16M5 12h14",
+            Self::ListBullet => "M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1",
+            Self::ListNumber => "M10 6h11M10 12h11M10 18h11M3 5l2-1v5M3 9h4M3 15a2 2 0 1 1 3 1.7L3 20h4",
+            Self::Code => "M7 6l-5 6 5 6M17 6l5 6-5 6M14 3l-4 18",
+            Self::Quote => "M4 6h6v7q0 4-6 5 4-2 4-6H4ZM14 6h6v7q0 4-6 5 4-2 4-6h-4Z",
+            Self::Sum => "M19 7V4H5l8 8-8 8h14v-3",
+            Self::Integral => "M18 5c-2-3-5-2-5.5 1l-1 12c-.5 3-3.5 4-5.5 1",
+            Self::Tip => "M9 17c0-4-4-4-4-8a7 7 0 1 1 14 0c0 4-4 4-4 8ZM10 21h4",
+            Self::Important => "M3 3h18v14H9l-6 4ZM12 6v4m0 3v.3",
+            Self::Warning => "M12 2 1.5 21h21ZM12 9v5m0 3v.2",
+            Self::Caution => "M8 2h8l6 6v8l-6 6H8l-6-6V8ZM12 7v6m0 4v.2",
+            Self::ZoomIn => "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5M7 10.5h7M10.5 7v7",
+            Self::ZoomOut => "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5M7 10.5h7",
             Self::Search => "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5",
             Self::Plus => "M5 12h14M12 5v14",
             Self::Import => "M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3",
@@ -146,7 +176,9 @@ impl IconKind {
             Self::Info => "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11.5v5m0-9v.2",
             Self::External => "M12 5H4v15h15v-8M14 3h7v7M21 3 10 14",
         };
-        let stroke = if matches!(self, Self::Plus | Self::Close) {
+        let stroke = if self == Self::Bold {
+            3.2
+        } else if matches!(self, Self::Plus | Self::Close) {
             2.1
         } else {
             1.85

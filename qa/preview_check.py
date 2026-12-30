@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import json
 import sys
 import tempfile
@@ -25,17 +26,11 @@ import qa_win  # noqa: E402
 import runner  # noqa: E402
 
 WM_VSCROLL, SB_TOP, SB_BOTTOM = 0x0115, 6, 7
-SB_VERT, SIF_ALL = 1, 0x17
 EM_GETFIRSTVISIBLELINE = 0x00CE
 EM_UNDO, EM_CANUNDO = 0x00C7, 0x00C6  # RichEdit 撤销 / 可撤销查询
 PREVIEW_CLASS = "FloralNativePreview"
 _u32 = ctypes.WinDLL("user32", use_last_error=True)
 _u32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-
-
-class SCROLLINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wt.UINT), ("fMask", wt.UINT), ("nMin", ctypes.c_int), ("nMax", ctypes.c_int),
-                ("nPage", wt.UINT), ("nPos", ctypes.c_int), ("nTrackPos", ctypes.c_int)]
 
 
 def find_preview(main: int) -> int:
@@ -53,17 +48,19 @@ def find_preview(main: int) -> int:
     return found[0] if found else 0
 
 
-def preview_pos(preview: int) -> int:
-    """读取预览子窗口竖向滚动条位置（SB_VERT）。"""
-    info = SCROLLINFO(cbSize=ctypes.sizeof(SCROLLINFO), fMask=SIF_ALL)
-    _u32.GetScrollInfo(preview, SB_VERT, ctypes.byref(info))
-    return info.nPos
+def preview_frame(preview: int, path: Path) -> str:
+    """预览使用自绘滚动条，直接比较窗口内容。"""
+    result = qa_win.capture_window(preview, path)
+    if not result["ok"]:
+        raise RuntimeError(result["error"])
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def make_md() -> tuple[str, int]:
     """外部 md：emoji + 中文 + 两个同名任务 + 长文；返回 (内容, 第二个 [ 的 UTF-8 字节偏移)。"""
     long_text = "\n\n".join(f"第 {i} 段长文，含 emoji 😀 与中文，用于把预览撑得足够长以便滚动核对。" for i in range(1, 61))
     content = "# 预览验收 🚀\n\n- [ ] 复核实验数据\n- [ ] 复核实验数据\n\n" + long_text + "\n"
+    content += "\n" + "".join(f"- 列表项 {i:03d}\n" for i in range(180))
     first = content.index("- [ ] 复核实验数据")
     second = content.index("- [ ] 复核实验数据", first + 1)
     return content, len(content[:second].encode("utf-8")) + 2
@@ -127,6 +124,9 @@ def run(exe: Path, out_dir: Path) -> dict:
         record("preview_child_exists", bool(preview), "未找到 FloralNativePreview 子窗口")
         if preview:
             # 预览 -> 正文：子窗口滚到底，父窗 on_preview_scroll 驱动正文滚动
+            conflicts.send_message(preview, pid, WM_VSCROLL, SB_TOP, 0)
+            time.sleep(0.2)
+            initial = preview_frame(preview, out_dir / "initial.png")
             b0 = conflicts.send_message(body, pid, EM_GETFIRSTVISIBLELINE)
             conflicts.send_message(preview, pid, WM_VSCROLL, SB_BOTTOM, 0)
             time.sleep(0.3)
@@ -134,12 +134,26 @@ def run(exe: Path, out_dir: Path) -> dict:
             report["detail"]["preview_to_body"] = {"before": b0, "after": b1}
             record("preview_scroll_drives_body", b1 != b0, f"正文首可见行未变化: {b0} -> {b1}")
             # 正文 -> 预览：正文滚到顶（EN_VSCROLL），父窗 on_body_scrolled 调预览 scroll_to
-            p0 = preview_pos(preview)
+            p0 = preview_frame(preview, out_dir / "bottom.png")
+            pages = [b1]
+            for _ in range(3):
+                conflicts.send_message(preview, pid, WM_VSCROLL, 2, 0)  # SB_PAGEUP
+                time.sleep(0.2)
+                pages.append(conflicts.send_message(body, pid, EM_GETFIRSTVISIBLELINE))
+            report["detail"]["list_pages"] = pages
+            record("long_list_preview_to_body", all(a > b > 0 for a, b in zip(pages, pages[1:])), str(pages))
+
+            frames = []
+            for index in range(3):
+                conflicts.send_message(body, pid, WM_VSCROLL, 2, 0)
+                time.sleep(0.2)
+                frames.append(preview_frame(preview, out_dir / f"page-{index}.png"))
+            record("long_list_body_to_preview", len(set(frames)) == len(frames), "连续翻页预览未变化")
             conflicts.send_message(body, pid, WM_VSCROLL, SB_TOP, 0)
             time.sleep(0.3)
-            p1 = preview_pos(preview)
+            p1 = preview_frame(preview, out_dir / "top.png")
             report["detail"]["body_to_preview"] = {"before": p0, "after": p1}
-            record("body_scroll_drives_preview", p1 != p0, f"预览滚动位置未变化: {p0} -> {p1}")
+            record("body_scroll_drives_preview", p1 == initial and p1 != p0, "回到顶部后预览未恢复初始内容")
     except Exception as exc:
         report["errors"].append(f"{type(exc).__name__}: {exc}")
     finally:

@@ -3,7 +3,7 @@
 //! 与网页原版 `rehype-raw + rehype-sanitize` 后的白名单一致：
 //! - 内联标签：`b/strong`、`i/em`、`u/ins`、`s/del/strike`、`sub`、`sup`、`kbd`、`code`、
 //!   `mark`、`span`（仅 `style` 的颜色/背景/粗细/斜体/下划线/删除线）、`font`（`color`）、
-//!   `abbr`、`a`（仅链接样式）、`br`、`img`（`src`/`alt`/`width`）。
+//!   `abbr`、`a`（受限链接）、`br`、`img`（`src`/`alt`/`width`）。
 //! - 块级标签：`details/summary`、`p`、`div`、`center`、`h1`..`h6`、`hr`、`img`。
 //! - 危险标签（`script`、`iframe`、`style`、`object`、`embed`、`form`、`input`、`svg`、
 //!   `video`、`audio`、`canvas` 等）整段跳过，不输出任何内容；
@@ -316,8 +316,8 @@ pub fn apply_style_attr(style: &mut InlineStyle, css: &str) {
             "background" | "background-color" => {
                 // 只接受纯色：带 gradient/url 的值忽略
                 if !value.contains("gradient") && !value.contains("url(") {
-                    if let Some(_c) = parse_css_color(value) {
-                        style.mark = true;
+                    if let Some(color) = parse_css_color(value) {
+                        style.background = Some(color);
                     }
                 }
             }
@@ -416,7 +416,8 @@ pub fn apply_inline_tag(
                 let alt = tag.attr("alt").unwrap_or("").to_string();
                 let width = tag.attr("width").and_then(|w| w.trim().parse::<u32>().ok());
                 if !src.is_empty() {
-                    out.push(Inline::Image { src, alt, width });
+                    let link = html_stack.last().map_or(base, |(_, s)| s).link_url.clone();
+                    out.push(Inline::Image { src, alt, width, link });
                 }
                 continue;
             }
@@ -446,8 +447,8 @@ pub fn apply_inline_tag(
             }
             "mark" => next.mark = true,
             "a" => {
-                next.link = true;
-                next.underline = true;
+                next.link_url = tag.attr("href").map(str::to_owned);
+                next.link = next.link_url.is_some();
             }
             "span" | "font" | "abbr" | "small" | "big" | "center" | "p" | "div" | "summary" => {
                 if tag.name == "font" {
@@ -478,7 +479,7 @@ pub fn apply_inline_tag(
 
 /// 把一段 HTML 块转换为块列表。
 ///
-/// 处理 `<details>/<summary>`（summary 显示为带 ▸ 标记的粗体行）、`<p>`、`<div>`、
+/// 处理 `<details>/<summary>`（summary 显示为带展开图标的粗体行）、`<p>`、`<div>`、
 /// `<center>`、`<h1>`..`<h6>`、`<hr>`、`<img>` 与行内标签的组合。
 /// 没有任何可见内容的块（例如单独的 `</details>`）返回空列表。
 pub fn convert_html_block(raw: &str, _start: usize, _end: usize) -> Vec<Block> {
@@ -498,6 +499,7 @@ pub fn convert_html_block(raw: &str, _start: usize, _end: usize) -> Vec<Block> {
         let kind = match heading.take() {
             Some(level) => BlockKind::Heading {
                 level,
+                id: None,
                 inlines: items,
             },
             None => BlockKind::Para(items),
@@ -568,13 +570,9 @@ pub fn convert_html_block(raw: &str, _start: usize, _end: usize) -> Vec<Block> {
                 if !tag.closing {
                     flush(&mut blocks, &mut inlines, &mut heading);
                     has_summary_marker = true;
-                    // summary 标题行：前缀 ▸ 与粗体
                     let mut s = InlineStyle::default();
                     s.bold = true;
-                    inlines.push(Inline::Text {
-                        text: "▸ ".to_string(),
-                        style: s.clone(),
-                    });
+                    inlines.push(Inline::SummaryMarker);
                     // 把后续到 </summary> 的文本按粗体输出
                     style_stack.clear();
                     style_stack.push(("summary".to_string(), s));
@@ -623,7 +621,8 @@ pub fn convert_html_block(raw: &str, _start: usize, _end: usize) -> Vec<Block> {
                 let alt = tag.attr("alt").unwrap_or("").to_string();
                 let width = tag.attr("width").and_then(|w| w.trim().parse::<u32>().ok());
                 if !src.is_empty() {
-                    inlines.push(Inline::Image { src, alt, width });
+                    let link = style_stack.last().and_then(|(_, s)| s.link_url.clone());
+                    inlines.push(Inline::Image { src, alt, width, link });
                 }
             }
             _ => {
@@ -652,8 +651,8 @@ pub fn convert_html_block(raw: &str, _start: usize, _end: usize) -> Vec<Block> {
                         }
                         "mark" => next.mark = true,
                         "a" => {
-                            next.link = true;
-                            next.underline = true;
+                            next.link_url = tag.attr("href").map(str::to_owned);
+                            next.link = next.link_url.is_some();
                         }
                         "font" => {
                             if let Some(c) = tag.attr("color").and_then(parse_css_color) {

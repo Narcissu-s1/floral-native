@@ -27,17 +27,23 @@ fn has_image_markup(text: &str) -> bool {
 
 /// 当前可见块（块底边越过视口顶边）在源文中的起始字节，供后台排版完成后保持阅读位置。
 fn visible_source_offset(doc: &Doc, scroll_y: i32) -> Option<usize> {
-    let idx = doc.visible_block_index(scroll_y)?;
-    Some(doc.blocks[idx].start)
+    let i = doc.positions.partition_point(|&(_, y)| y <= scroll_y);
+    doc.positions.get(i.saturating_sub(1)).map(|&(offset, _)| offset)
 }
 
-/// 点击命中结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navigation {
+    Anchor(usize),
+    Strip { index: usize, pos: i32 },
+}
+
 #[derive(Clone, Debug)]
 pub enum Hit {
     /// 任务复选框：`offset` 为源文 `[` 的字节位置，`checked` 为点击前的状态。
     Task { offset: usize, checked: bool },
     /// 链接。
     Link(String),
+    Navigate(Navigation),
 }
 
 /// 单个预览窗口的全部状态（由 `window.rs` 持有一个 `RefCell<WindowState>`）。
@@ -52,6 +58,7 @@ pub struct PreviewState {
     pub base_dir: PathBuf,
     /// 正文字号（逻辑像素）。
     pub font_size: u32,
+    paragraph_gap: u32,
     // 字号与文本不变时，切换字族仍须重新测量行宽及任务点击区域。
     fonts: std::sync::Arc<crate::storage::FontFamilies>,
     /// 是否深色主题。
@@ -96,6 +103,7 @@ impl PreviewState {
             text: String::new(),
             base_dir: PathBuf::new(),
             font_size: 14,
+            paragraph_gap: crate::shared::paragraph_gap(),
             fonts: crate::shared::fonts(),
             dark: false,
             tile: false,
@@ -159,6 +167,7 @@ impl PreviewState {
         }
         let font_size = font_size.max(8);
         let fonts = crate::shared::fonts();
+        let paragraph_gap = crate::shared::paragraph_gap();
         // 所有影响排版结果的输入都未变化，且当前排版已追平最新代次（或完全相同的输入已在后台排队）：
         // 无需重新解析与排版
         let layout_up_to_date =
@@ -168,6 +177,7 @@ impl PreviewState {
             && self.base_dir == base_dir
             && self.font_size == font_size
             && self.fonts == fonts
+            && self.paragraph_gap == paragraph_gap
             && self.dark == dark
             && self.allow_html == allow_html
         {
@@ -178,6 +188,7 @@ impl PreviewState {
         self.base_dir = base_dir;
         self.font_size = font_size;
         self.fonts = fonts;
+        self.paragraph_gap = paragraph_gap;
         self.dark = dark;
         self.allow_html = allow_html;
         // 内容变化后复制反馈失效
@@ -206,6 +217,7 @@ impl PreviewState {
                 &self.text,
                 &self.base_dir,
                 self.font_size,
+                self.paragraph_gap,
                 self.dark,
                 self.allow_html,
                 self.scale(),
@@ -237,6 +249,7 @@ impl PreviewState {
             blocks: &blocks,
             theme: &theme,
             font_size: self.font_size,
+            paragraph_gap: self.paragraph_gap,
             scale: self.scale(),
             width: self.viewport_w.max(60),
             base_dir: &self.base_dir,
@@ -357,29 +370,65 @@ impl PreviewState {
         let Some(doc) = &self.doc else {
             return 0;
         };
-        let Some(idx) = doc.block_index_for_offset(offset) else {
+        let i = doc.positions.partition_point(|&(start, _)| start <= offset);
+        let Some(&(_, y)) = doc.positions.get(i.saturating_sub(1)) else {
             return 0;
         };
-        let b = &doc.blocks[idx];
-        let pad = (8.0 * self.scale()).round() as i32;
-        let target = (b.y - pad).max(0).min(self.max_scroll());
+        let target = y.clamp(0, self.max_scroll());
         target as isize
     }
 
     /// 当前可见的第一个块在源文中的起始字节。
     pub fn visible_block_offset(&self) -> Option<usize> {
         let doc = self.doc.as_ref()?;
-        let idx = doc.visible_block_index(self.scroll_y)?;
-        Some(doc.blocks[idx].start)
+        visible_source_offset(doc, self.scroll_y)
     }
 
     /// 文档坐标命中测试（任务复选框优先，其次链接）。
     ///
     /// 后台排版尚未追上最新输入时，当前 `doc` 是过期预览：任务命中一律拒绝，
     /// 避免过期的旧复选框触发错误的源文偏移；链接不依赖源文偏移，仍可点击。
-    pub fn hit_test(&self, x: i32, y: i32) -> Option<Hit> {
+    pub fn navigate(&mut self, action: Navigation) {
+        match action {
+            Navigation::Anchor(offset) => self.scroll_y = self.target_scroll_for(offset) as i32,
+            Navigation::Strip { index, pos } => {
+                let Some(strip) = self.doc.as_mut().and_then(|doc| doc.strips.get_mut(index)) else {
+                    return;
+                };
+                let left = if strip.fit.is_some() { strip.bar } else { 0 };
+                let page = (strip.w - strip.bar).max(1);
+                if pos < left || strip.scaled {
+                    strip.scaled = !strip.scaled;
+                    strip.offset = 0;
+                } else if pos < left + strip.bar {
+                    strip.offset = (strip.offset - page).max(0);
+                } else if pos >= strip.w - strip.bar {
+                    strip.offset = (strip.offset + page).min(strip.full - strip.w);
+                } else {
+                    let track = (strip.w - left - strip.bar * 2).max(1);
+                    let ratio = (pos - left - strip.bar) as f32 / track as f32;
+                    strip.offset = (ratio * (strip.full - strip.w) as f32).round() as i32;
+                }
+            }
+        }
+    }
+
+    pub fn hit_test(&self, mut x: i32, y: i32) -> Option<Hit> {
         let doc = self.doc.as_ref()?;
         let dy = y + self.scroll_y;
+        for (index, strip) in doc.strips.iter().enumerate() {
+            if dy < strip.y || dy >= strip.y + strip.bar + strip.h {
+                continue;
+            }
+            if x < strip.x || x >= strip.x + strip.w {
+                return None;
+            }
+            if dy < strip.y + strip.bar || strip.scaled {
+                return Some(Hit::Navigate(Navigation::Strip { index, pos: x - strip.x }));
+            }
+            x += strip.offset;
+            break;
+        }
         let stale = !self.is_current();
         if !stale {
             for t in &doc.tasks {
@@ -393,6 +442,9 @@ impl PreviewState {
         }
         for l in &doc.links {
             if x >= l.x && x < l.x + l.w && dy >= l.y && dy < l.y + l.h {
+                if let Some(&offset) = doc.targets.get(&l.url) {
+                    return Some(Hit::Navigate(Navigation::Anchor(offset)));
+                }
                 return Some(Hit::Link(l.url.clone()));
             }
         }

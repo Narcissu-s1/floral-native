@@ -1,4 +1,4 @@
-//! 构建脚本：把原版 `assets/icon.ico` 作为 Win32 图标资源嵌入可执行文件。
+//! 构建脚本：将应用图标和 Cargo 版本信息嵌入 Windows 可执行文件。
 //!
 //! 做法：优先复用本机已装的 Windows SDK `rc.exe`，把只含 ASCII 相对路径的
 //! 资源脚本编译为 `.res`，再通过 `cargo:rustc-link-arg-bins` 交给链接器合并进 exe。
@@ -16,6 +16,7 @@ const APP_ICON_ID: u32 = 1;
 fn main() {
     // 构建脚本与图标文件变化时重新运行；SDK 定位相关的环境变量变化时也重新运行
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     for var in [
         "RC",
@@ -62,7 +63,38 @@ fn main() {
     // 这样项目路径含空格或中文时，rc.exe 无需解析脚本内的非 ASCII 路径，也不依赖 shell 转义。
     let rc_script = out_dir.join("floral_icon.rc");
     let res_file = out_dir.join("floral_icon.res");
-    let script = format!("{APP_ICON_ID} ICON \"icon.ico\"\n");
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    let script = format!(
+        r#"{APP_ICON_ID} ICON "icon.ico"
+1 VERSIONINFO
+FILEVERSION {numeric}
+PRODUCTVERSION {numeric}
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Floral Native\0"
+            VALUE "FileVersion", "{version}\0"
+            VALUE "ProductName", "Floral Native\0"
+            VALUE "ProductVersion", "{version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
     if let Err(err) = fs::write(&rc_script, script) {
         println!("cargo:warning=写入图标资源脚本失败（{err}），跳过嵌入应用图标资源");
         return;
